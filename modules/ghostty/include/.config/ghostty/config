@@ -98,6 +98,8 @@ keybind = "ctrl+0=reset_font_size"
 # Linux-only
 keybind = "ctrl+shift+,=reload_config"
 keybind = "ctrl+shift+v=paste_from_clipboard"
+# Ghostty on macOS always sends Ctrl+/ as Ctrl+_ to avoid a system beep, so do the same here
+keybind = "ctrl+/=text:\x1f"
 
 # Send the correct form of Ctrl+Shift+E when extended-keys is enabled in Tmux
 keybind = "ctrl+shift+e=text:\x1b[101:69;6u"

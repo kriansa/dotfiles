@@ -5,6 +5,8 @@ adjust-cell-width = -1
 # Unbind keys that should be Linux-only
 keybind = "ctrl+shift+,=unbind"
 keybind = "ctrl+shift+v=unbind"
+# Any binding on Ctrl+/ brings back the system beep that Ghostty avoids by sending it as Ctrl+_
+keybind = "ctrl+/=unbind"
 
 # Keybinds for default terminal behavior
 keybind = "super+shift+,=reload_config"
