@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+#
+# window-focus - bring the application a process belongs to to the front.
+#
+# The process does not have to be the application itself: its parents are followed
+# until one of them is an application, so the pid of a shell raises the terminal it is
+# running in.
+#
+# macOS activates applications, not windows. With several windows open, the one that
+# comes forward is whichever the application last had in front.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+window-focus - bring the application running a process to the front.
+
+Usage: window-focus PID
+       window-focus --help
+
+Argument:
+  PID            A process id. When the process is not an application itself, the
+                 closest of its parents that is one is raised instead.
+
+Options:
+  -h, --help     Show this help and exit.
+EOF
+}
+
+main() {
+  local app
+
+  pid=""
+
+  parse-args "$@"
+
+  if ! ps -p "$pid" >/dev/null 2>&1; then
+    die 1 "there is no process $pid"
+  fi
+
+  app=$(app-of-pid "$pid") || die 1 "process $pid does not belong to any application"
+
+  # `open` on an application that is already running activates it rather than starting
+  # a second copy.
+  open "$app" || die 1 "could not activate $app"
+}
+
+# Report a fatal error and stop with status $1.
+die() {
+  printf 'window-focus: %s\n' "${*:2}" >&2
+  exit "$1"
+}
+
+# Parse the single pid argument into the global `pid`. Exits 2 on any argument error and
+# 0 after --help.
+parse-args() {
+  case "${1:-}" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+
+  if [[ $# -ne 1 || ! "$1" =~ ^[0-9]+$ ]]; then
+    usage >&2
+    die 2 "you need to specify one process id"
+  fi
+
+  pid=$1
+}
+
+# Print the application bundle of process $1 or of its closest parent that is an
+# application, or fail when none of them is.
+#
+# `ps -o comm=` gives the full path of the executable, and an application's executable
+# lives inside its bundle at Name.app/Contents/MacOS/. The bundle `open` wants is the
+# path up to the first ".app", which also turns a helper app nested inside another
+# (Name.app/Contents/Frameworks/Helper.app/...) into the application that owns it.
+app-of-pid() {
+  local pid=$1 exe hops=0
+
+  while [[ -n "$pid" && "$pid" != 0 && "$pid" != 1 && $hops -lt 32 ]]; do
+    exe=$(ps -p "$pid" -o comm= 2>/dev/null) || return 1
+    if [[ "$exe" == *.app/Contents/MacOS/* ]]; then
+      printf '%s' "${exe%%.app/*}.app"
+      return 0
+    fi
+    pid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d '[:space:]')
+    hops=$((hops + 1))
+  done
+
+  return 1
+}
+
+main "$@"

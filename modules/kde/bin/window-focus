@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+#
+# window-focus - bring the window of a process to the front.
+#
+# The process does not have to own a window itself: its parents are tried in turn, and
+# the closest one that has a window is raised, so the pid of a shell raises the terminal
+# it is running in.
+#
+# Under Wayland an application cannot bring a window forward, so the request goes to the
+# compositor. KWin only takes such requests as a script, which is loaded, run and
+# unloaded again here. A script cannot answer back, so this is best effort: a process
+# without a window anywhere up its family does nothing, and still succeeds.
+#
+# Ghostty draws all of its windows from a single process, so with several of them open
+# the one raised is whichever KWin happens to list first.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+window-focus - bring the window of a process to the front.
+
+Usage: window-focus PID
+       window-focus --help
+
+Argument:
+  PID            A process id. When the process has no window of its own, the
+                 window of its closest parent that has one is raised instead.
+
+Options:
+  -h, --help     Show this help and exit.
+EOF
+}
+
+main() {
+  local pids
+
+  pid=""
+  script=""   # the KWin script file, removed on exit
+
+  parse-args "$@"
+
+  if ! command -v busctl >/dev/null 2>&1; then
+    die 1 "busctl is not installed"
+  fi
+
+  pids=$(lineage-of "$pid") || die 1 "there is no process $pid"
+
+  trap 'rm -f "$script"' EXIT
+  script=$(mktemp --suffix=.js) || die 1 "could not write a KWin script"
+  kwin-script "$pids" >"$script"
+  run-kwin-script "$script"
+}
+
+# Report a fatal error and stop with status $1.
+die() {
+  printf 'window-focus: %s\n' "${*:2}" >&2
+  exit "$1"
+}
+
+# Parse the single pid argument into the global `pid`. Exits 2 on any argument error and
+# 0 after --help.
+parse-args() {
+  case "${1:-}" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+
+  if [[ $# -ne 1 || ! "$1" =~ ^[0-9]+$ ]]; then
+    usage >&2
+    die 2 "you need to specify one process id"
+  fi
+
+  pid=$1
+}
+
+# Print process $1 and its parents, closest first and comma separated, stopping before
+# init. Fails when process $1 does not exist.
+lineage-of() {
+  local pid=$1 parent lineage="" hops=0
+
+  if ! ps -p "$pid" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  while [[ -n "$pid" && "$pid" != 0 && "$pid" != 1 && $hops -lt 32 ]]; do
+    lineage+="${lineage:+,}$pid"
+    parent=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d '[:space:]')
+    pid=$parent
+    hops=$((hops + 1))
+  done
+
+  printf '%s' "$lineage"
+}
+
+# Print a KWin script that activates the window of the first process in the comma
+# separated list $1 that has one.
+#
+# Only normal windows count, so a panel or the desktop of some process up the family -
+# plasmashell, say - is never what gets raised.
+kwin-script() {
+  cat <<EOF
+function activate(pids) {
+  const windows = workspace.windowList()
+  for (const pid of pids) {
+    for (const window of windows) {
+      if (window.pid === pid && window.normalWindow) {
+        workspace.activeWindow = window
+        return
+      }
+    }
+  }
+}
+
+activate([$1])
+EOF
+}
+
+# Load script file $1 into KWin, run it and unload it again.
+#
+# KWin answers the call to run only once the script has been evaluated, so unloading
+# right after it returns cannot cut the script short.
+run-kwin-script() {
+  local name="window-focus-$$" reply id status=0
+
+  reply=$(kwin-scripting loadScript ss "$1" "$name" 2>&1) ||
+    die 1 "KWin did not accept the script: $reply"
+
+  # The reply reads "i <id>"; a negative id means KWin refused the script.
+  id=${reply#i }
+  if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+    die 1 "KWin refused to load the script"
+  fi
+
+  reply=$(busctl --user call org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script run 2>&1) ||
+    status=$?
+  kwin-scripting unloadScript s "$name" >/dev/null 2>&1 || true
+
+  if [[ $status -ne 0 ]]; then
+    die 1 "KWin could not run the script: $reply"
+  fi
+}
+
+kwin-scripting() {
+  busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting "$@"
+}
+
+main "$@"

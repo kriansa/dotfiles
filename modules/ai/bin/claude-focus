@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+#
+# claude-focus - bring the pane of a running Claude Code session on screen.
+#
+# Claude Code writes ~/.claude/sessions/<pid>.json for every session it starts. This
+# picks one out by name, session id or process id and hands that process to tmux-focus,
+# which finds the pane it is running in and reveals it through however many nested tmux
+# sessions stand in the way.
+#
+# The process id is the handle passed on, not the pane the file also records: a process
+# can be in only one pane, so looking it up live cannot go stale.
+#
+# A session file outlives the session that wrote it, so a match is only followed when
+# the process is still there - and still the same one, which is what the recorded start
+# time is compared for.
+
+set -euo pipefail
+
+SESSIONS_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+
+usage() {
+  cat <<'EOF'
+claude-focus - reveal the pane of a running Claude Code session.
+
+Usage: claude-focus [--raise] [--dry-run] ID
+       claude-focus --help
+
+Argument:
+  ID             A session name, a session id or a process id. An exact match on
+                 any of the three wins; failing that, a name or session id is
+                 matched by prefix. Several matches, or a session that is no
+                 longer running, are reported rather than guessed at.
+
+Options:
+  --raise        Also bring the terminal emulator to the front (passed through to
+                 tmux-focus).
+  -n, --dry-run  Print what tmux-focus would do instead of doing it.
+  -h, --help     Show this help and exit.
+EOF
+}
+
+main() {
+  id=""
+  raise=""
+  dry_run=""
+  matches=()   # the session rows the id selected
+
+  parse-args "$@"
+  focus-session
+}
+
+# Report a fatal error and stop with status $1.
+die() {
+  printf 'claude-focus: %s\n' "${*:2}" >&2
+  exit "$1"
+}
+
+# Parse options and the single positional id into globals. Exits 2 on any argument
+# error (printing usage on an unknown option) and 0 after --help.
+parse-args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --raise)
+        raise=1
+        shift
+        ;;
+      -n|--dry-run)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        usage >&2
+        die 2 "unknown option '$1'"
+        ;;
+      *)
+        if [[ -z "$id" ]]; then
+          id="$1"
+          shift
+        else
+          die 2 "unexpected argument '$1'"
+        fi
+        ;;
+    esac
+  done
+
+  # Anything after `--` is an id that looks like an option.
+  if [[ -z "$id" && $# -gt 0 ]]; then
+    id="$1"
+  fi
+
+  if [[ -z "$id" ]]; then
+    usage >&2
+    die 2 "you need to specify a session"
+  fi
+}
+
+focus-session() {
+  local pid name session_id cwd status procstart code=0
+
+  if [[ ! -d "$SESSIONS_DIR" ]]; then
+    die 1 "$SESSIONS_DIR does not exist; no sessions have been recorded"
+  fi
+
+  find-matches "$id"
+
+  if [[ ${#matches[@]} -eq 0 ]]; then
+    die 1 "no Claude Code session matches '$id'"
+  fi
+  if [[ ${#matches[@]} -gt 1 ]]; then
+    report-ambiguous
+  fi
+
+  IFS=$'\t' read -r pid name session_id cwd status procstart <<< "${matches[0]}"
+
+  is-running "$pid" "$procstart" || code=$?
+  case $code in
+    1) die 1 "session '$name' is not running - there is no process $pid" ;;
+    2) die 1 "session '$name' is not running - process $pid belongs to something else now" ;;
+  esac
+
+  hand-over "$pid"
+}
+
+# Fill `matches` with the session rows the id selects: every exact match on process id,
+# name or session id, or - when there is no exact match at all - every name or session
+# id it is a prefix of.
+find-matches() {
+  local wanted=$1 row pid name session_id
+
+  matches=()
+
+  while IFS= read -r row; do
+    IFS=$'\t' read -r pid name session_id _ <<< "$row"
+    if [[ "$pid" == "$wanted" || "$name" == "$wanted" || "$session_id" == "$wanted" ]]; then
+      matches+=("$row")
+    fi
+  done < <(sessions)
+
+  if [[ ${#matches[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  while IFS= read -r row; do
+    IFS=$'\t' read -r pid name session_id _ <<< "$row"
+    if [[ -n "$name" && "$name" == "$wanted"* ]] ||
+       [[ -n "$session_id" && "$session_id" == "$wanted"* ]]; then
+      matches+=("$row")
+    fi
+  done < <(sessions)
+}
+
+# Print one tab separated row per session file: process id, name, session id, working
+# directory, status and recorded start time. The process id is the file's own name.
+sessions() {
+  local file json pid
+
+  for file in "$SESSIONS_DIR"/*.json; do
+    [[ -e "$file" ]] || continue
+    pid=${file##*/}
+    pid=${pid%.json}
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+
+    json=$(<"$file")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$pid" \
+      "$(json-string "$json" name)" \
+      "$(json-string "$json" sessionId)" \
+      "$(json-string "$json" cwd)" \
+      "$(json-string "$json" status)" \
+      "$(json-string "$json" procStart)"
+  done
+}
+
+# Print the string value of key $2 in the JSON document $1, or nothing when the key is
+# missing. The session files are a single compact line, which makes this a pair of
+# trims: everything up to the value's opening quote, then everything from its closing
+# one. Keys that merely start the same ("nameSource" against "name") cannot collide,
+# because the pattern includes the colon and both quotes.
+json-string() {
+  local json=$1 key=$2 rest
+
+  rest=${json#*\""$key"\":\"}
+  if [[ "$rest" == "$json" ]]; then
+    return 0
+  fi
+  printf '%s' "${rest%%\"*}"
+}
+
+# Whether process $1 is still the session that recorded start time $2: 0 when it is,
+# 1 when there is no such process, 2 when the pid has been recycled by another one.
+#
+# Comparing start times is what tells a live session from a stale file whose pid has
+# since been handed to something unrelated. Claude Code records the start time as UTC
+# ctime, which is exactly what `ps -o lstart=` prints when TZ says UTC; the two are
+# squeezed before comparing because the day of the month is blank-padded.
+is-running() {
+  local pid=$1 recorded=$2 actual
+
+  actual=$(TZ=UTC ps -p "$pid" -o lstart= 2>/dev/null || true)
+  if [[ -z "$actual" ]]; then
+    return 1
+  fi
+  if [[ -z "$recorded" ]]; then
+    return 0
+  fi
+  if [[ "$(squeeze "$actual")" != "$(squeeze "$recorded")" ]]; then
+    return 2
+  fi
+  return 0
+}
+
+# Collapse runs of blanks and trim both ends, so two spellings of one timestamp compare
+# equal.
+squeeze() {
+  local IFS=' '
+
+  # Splitting the value into words and rejoining them is the squeeze; globbing is
+  # turned off around it so a stray '*' in a malformed timestamp cannot become a
+  # list of file names.
+  set -f
+  # shellcheck disable=SC2086  # the word splitting is the point
+  set -- $1
+  set +f
+
+  printf '%s' "$*"
+}
+
+# Several sessions answer to the id, so show them and let the caller choose. Whether
+# each is still running is part of the answer: a stale file is often exactly the
+# duplicate that made the id ambiguous.
+report-ambiguous() {
+  local row pid name session_id cwd status procstart state
+
+  printf "claude-focus: '%s' matches more than one session:\n" "$id" >&2
+  for row in "${matches[@]}"; do
+    IFS=$'\t' read -r pid name session_id cwd status procstart <<< "$row"
+    state=${status:-unknown}
+    is-running "$pid" "$procstart" || state="not running"
+    printf '  %-7s %-42s %-12s %s\n' "$pid" "$name" "$state" "${cwd/#$HOME/~}" >&2
+  done
+  printf 'claude-focus: pass a process id to pick one.\n' >&2
+
+  exit 1
+}
+
+hand-over() {
+  local -a args
+
+  if ! command -v tmux-focus >/dev/null 2>&1; then
+    die 1 "tmux-focus is not on PATH; it comes with the tmux module"
+  fi
+
+  args=()
+  [[ -n "$raise" ]] && args+=(--raise)
+  [[ -n "$dry_run" ]] && args+=(--dry-run)
+  args+=("$1")
+
+  exec tmux-focus "${args[@]}"
+}
+
+main "$@"

@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+#
+# tmux-focus - reveal a pane, however deeply nested it is.
+#
+# Focusing a pane is one switch per layer rather than one switch. A nested session
+# (see tmux-nest) is drawn by a client whose terminal IS a pane of another session,
+# so a pane inside one is on screen only when every session between it and the real
+# terminal has the right window and pane selected. This walks that chain outward
+# from the target and selects at each level.
+#
+# The chain is read from live state: a session is being displayed in a pane when one
+# of its clients' ttys is that pane's tty - the same relationship tmux-nest uses to
+# find a nest's host. Derived rather than recorded, it stays correct for a nest that
+# has since been detached and reattached somewhere else.
+#
+# Nothing is ever attached or created here. A target whose chain ends at a session no
+# client is showing is reported as an error, not taken as licence to commandeer some
+# terminal that happens to be free.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+tmux-focus - reveal a pane through any number of nested tmux sessions.
+
+Usage: tmux-focus [--raise] [--dry-run] TARGET
+       tmux-focus --help
+
+Argument:
+  TARGET         A process id, or anything tmux accepts as a target: %pane,
+                 @window, $session, or session:window.pane. A process id is
+                 resolved to the pane the process runs in, and is the surer
+                 handle: tmux matches names by prefix and pattern, so asking
+                 for "web" can land on "website".
+
+Options:
+  --raise        Also bring the terminal emulator to the front, by handing the
+                 tmux client on it to window-focus (from the kde or macos
+                 module). Best effort - failing to raise is reported but does
+                 not fail the command.
+  -n, --dry-run  Print the tmux commands instead of running them.
+  -h, --help     Show this help and exit.
+EOF
+}
+
+main() {
+  target=""
+  raise=""
+  dry_run=""
+
+  target_pane=""      # the pane to reveal
+  target_window=""
+  target_session=""
+  outer_tty=""        # tty of the real terminal at the end of the chain
+  outer_client=""     # pid of the tmux client running on that terminal
+
+  # The chain, innermost first: parallel lists of the window and the pane to select
+  # at each level between the target and the terminal.
+  chain_windows=()
+  chain_panes=()
+
+  parse-args "$@"
+  resolve-target
+  build-chain
+  apply-chain
+
+  if [[ -n "$raise" ]]; then
+    raise-terminal
+  fi
+}
+
+# Report a fatal error and stop with status $1.
+die() {
+  printf 'tmux-focus: %s\n' "${*:2}" >&2
+  exit "$1"
+}
+
+# Report something that went wrong without failing the command.
+warn() {
+  printf 'tmux-focus: %s\n' "$*" >&2
+}
+
+# Parse options and the single positional target into globals. Exits 2 on any
+# argument error (printing usage on an unknown option) and 0 after --help.
+parse-args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --raise)
+        raise=1
+        shift
+        ;;
+      -n|--dry-run)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        usage >&2
+        die 2 "unknown option '$1'"
+        ;;
+      *)
+        if [[ -z "$target" ]]; then
+          target="$1"
+          shift
+        else
+          die 2 "unexpected argument '$1'"
+        fi
+        ;;
+    esac
+  done
+
+  # Anything after `--` is a target that looks like an option, e.g. a session whose
+  # name starts with a dash.
+  if [[ -z "$target" && $# -gt 0 ]]; then
+    target="$1"
+  fi
+
+  if [[ -z "$target" ]]; then
+    usage >&2
+    die 2 "you need to specify a target"
+  fi
+}
+
+# Resolve the argument into the pane to reveal, its window and its session.
+#
+# A number is a process id; everything else goes to tmux as a target, which accepts
+# ids (%pane, @window, $session) and session:window.pane alike, and resolves a window
+# or a session to its active pane.
+resolve-target() {
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    resolve-pid "$target"
+  else
+    resolve-tmux-target "$target"
+  fi
+}
+
+resolve-tmux-target() {
+  local row format
+  format=$'#{pane_id}\t#{window_id}\t#{session_id}'
+
+  # tmux's own message ("no server running on ...") is the useful one when the
+  # command fails outright; a target that merely doesn't exist makes tmux print
+  # nothing and still exit 0, which is the empty case below.
+  row=$(tmux display-message -t "$1" -p "$format" 2>&1) || die 1 "$row"
+  if [[ -z "${row//[[:space:]]/}" ]]; then
+    die 1 "no pane, window or session matches '$1'"
+  fi
+
+  IFS=$'\t' read -r target_pane target_window target_session <<< "$row"
+}
+
+resolve-pid() {
+  local tty row
+
+  tty=$(tty-of-pid "$1") ||
+    die 1 "process $1 is not running, or is not attached to a terminal"
+
+  row=$(pane-with-tty "$tty") ||
+    die 1 "no tmux pane on this server is running process $1 (terminal $tty)"
+
+  IFS=$'\t' read -r target_pane target_window target_session <<< "$row"
+}
+
+# Print the terminal of process $1 the way tmux spells it (/dev/ttys003, /dev/pts/3),
+# climbing to the nearest ancestor that has one.
+#
+# `ps` reports a bare name and writes "?" or "??" for a process with no controlling
+# terminal. The climb is what lets a program hand over its own pid: a hook's helper
+# process is often started without a terminal of its own and inherits none, while the
+# program that spawned it is sitting in the pane we are after.
+tty-of-pid() {
+  local pid=$1 name hops=0
+
+  while [[ -n "$pid" && "$pid" != 0 && "$pid" != 1 && $hops -lt 32 ]]; do
+    name=$(ps -p "$pid" -o tty= 2>/dev/null | tr -d '[:space:]')
+    if [[ -z "$name" ]]; then
+      return 1   # no such process
+    fi
+    if [[ "$name" != '?'* ]]; then
+      printf '/dev/%s' "$name"
+      return 0
+    fi
+    pid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d '[:space:]')
+    hops=$((hops + 1))
+  done
+
+  return 1
+}
+
+# Print "pane_id<TAB>window_id<TAB>session_id" for the pane whose terminal is $1, or
+# fail when no pane on this server has it.
+pane-with-tty() {
+  local wanted=$1 tty pane window session
+
+  while IFS=$'\t' read -r tty pane window session; do
+    if [[ "$tty" == "$wanted" ]]; then
+      printf '%s\t%s\t%s' "$pane" "$window" "$session"
+      return 0
+    fi
+  done < <(tmux list-panes -a -F $'#{pane_tty}\t#{pane_id}\t#{window_id}\t#{session_id}' 2>/dev/null)
+
+  return 1
+}
+
+# Print "tty<TAB>pid" for every client attached to session $1, one per line.
+clients-of() {
+  local wanted=$1 tty pid session
+
+  while IFS=$'\t' read -r tty pid session; do
+    if [[ "$session" == "$wanted" ]]; then
+      printf '%s\t%s\n' "$tty" "$pid"
+    fi
+  done < <(tmux list-clients -F $'#{client_tty}\t#{client_pid}\t#{session_id}' 2>/dev/null)
+}
+
+# Walk outward from the target's session to the terminal that is really on screen,
+# recording the window and pane to select at every level on the way.
+build-chain() {
+  local session=$target_session hops=0 i tty pid host host_pane host_window
+  local -a ttys pids
+
+  chain_windows=("$target_window")
+  chain_panes=("$target_pane")
+
+  while :; do
+    ttys=()
+    pids=()
+    while IFS=$'\t' read -r tty pid; do
+      ttys+=("$tty")
+      pids+=("$pid")
+    done < <(clients-of "$session")
+
+    if [[ ${#ttys[@]} -eq 0 ]]; then
+      die 1 "$(describe-session "$session") is not displayed anywhere - no client is attached to it"
+    fi
+
+    # A client on a real terminal ends the walk: the session is already on screen, so
+    # nothing outside it has to change.
+    for ((i = 0; i < ${#ttys[@]}; i++)); do
+      if ! pane-with-tty "${ttys[$i]}" >/dev/null; then
+        outer_tty=${ttys[$i]}
+        outer_client=${pids[$i]}
+        return 0
+      fi
+    done
+
+    # Every client is a pane on this server, so this session is a nest; carry on from
+    # the pane that displays it.
+    host=$(pane-with-tty "${ttys[0]}")
+    IFS=$'\t' read -r host_pane host_window session <<< "$host"
+    chain_windows+=("$host_window")
+    chain_panes+=("$host_pane")
+
+    hops=$((hops + 1))
+    if [[ $hops -gt 16 ]]; then
+      die 1 "gave up after 16 levels - is a session being displayed inside itself?"
+    fi
+  done
+}
+
+# The name of a session, for error messages, falling back to its id.
+describe-session() {
+  local name
+  name=$(tmux display-message -t "$1" -p '#{session_name}' 2>/dev/null || true)
+  printf "session '%s'" "${name:-$1}"
+}
+
+# Select from the inside out, so the outermost switch happens last and whatever it
+# brings into view is already showing the right thing.
+#
+# Both selects are needed at every level: select-window moves the session to the
+# window, select-pane moves that window to the pane, and neither does the other's
+# job. Selecting a pane also lifts a zoom held by one of its neighbours, which is
+# what makes the pane visible rather than merely current.
+apply-chain() {
+  local i
+
+  for ((i = 0; i < ${#chain_panes[@]}; i++)); do
+    run-tmux select-window -t "${chain_windows[$i]}"
+    run-tmux select-pane -t "${chain_panes[$i]}"
+  done
+}
+
+run-tmux() {
+  if [[ -n "$dry_run" ]]; then
+    printf 'tmux %s\n' "$*"
+    return 0
+  fi
+  tmux "$@"
+}
+
+# Bring the terminal emulator showing the outermost session to the front. The tmux
+# client is a descendant of the emulator, and window-focus climbs from a process to
+# the closest parent that owns a window, so the client's pid is all it needs.
+#
+# Best effort throughout: the pane is focused either way, and a window that cannot be
+# raised is worth a warning, not a failure.
+raise-terminal() {
+  if ! command -v window-focus >/dev/null 2>&1; then
+    warn "window-focus is not on PATH; the terminal was not raised"
+    return 0
+  fi
+
+  if [[ -n "$dry_run" ]]; then
+    printf 'window-focus %s\n' "$outer_client"
+    return 0
+  fi
+
+  window-focus "$outer_client" || warn "could not raise the terminal showing $outer_tty"
+}
+
+main "$@"
