@@ -1,5 +1,5 @@
 {
-  "$schema" : "https:\/\/schema.linearmouse.app\/0.10.4",
+  "$schema" : "https:\/\/schema.linearmouse.app\/0.13.0",
   "schemes" : [
     {
       "if" : {
@@ -15,26 +15,59 @@
       }
     },
     {
+      "if" : {
+        "device" : {
+          "category" : "mouse"
+        }
+      },
+      "pointer" : {
+        "disableAcceleration" : true
+      },
+      "scrolling" : {
+        "acceleration" : {
+          "vertical" : 1
+        },
+        "distance" : {
+          "vertical" : 3
+        },
+        "reverse" : {
+          "vertical" : true
+        },
+        "smoothed" : {
+          "vertical" : {
+            "enabled" : false
+          }
+        },
+        "speed" : {
+          "vertical" : 0
+        }
+      }
+    },
+    {
       "buttons" : {
         "clickDebouncing" : {
           "timeout" : 0
         },
         "mappings" : [
           {
-            "action" : "none",
-            "button" : 3,
-            "command" : false,
-            "control" : false,
-            "option" : false,
-            "shift" : false
+            "outcomes" : {
+              "shortPress" : "none"
+            },
+            "trigger" : {
+              "input" : {
+                "button" : 3
+              }
+            }
           },
           {
-            "action" : "none",
-            "button" : 4,
-            "command" : false,
-            "control" : false,
-            "option" : false,
-            "shift" : false
+            "outcomes" : {
+              "shortPress" : "none"
+            },
+            "trigger" : {
+              "input" : {
+                "button" : 4
+              }
+            }
           }
         ]
       },
