@@ -25,6 +25,7 @@ modules = [
   # Only for UI
   { name = "ghostty", scopes = ["personal", "work"] },
   { name = "yazi", scopes = ["personal", "work"] },
+  { name = "peripherals", scopes = ["personal", "work"] },
 
   # Only for Linux
   { name = "linux", scopes = ["personal", "devbox"] },

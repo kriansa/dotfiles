@@ -1,0 +1,497 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Show or set the polling rate of a wired Corsair M75 mouse.
+
+Usage:
+  mouse-pollrate          show the current and maximum polling rate
+  mouse-pollrate 2000     set the polling rate (1000, 2000, 4000 or 8000 Hz)
+
+The mouse is configured the same way Corsair's iCUE does it: by exchanging 128-byte HID
+reports on the mouse's Corsair-specific interface (usage page 0xFF42, usage 1), using the
+protocol Corsair calls "Bragi". Works on macOS (IOKit) and Linux (/dev/hidraw*).
+
+After a change the mouse disconnects and reconnects (under a second) so the computer
+picks up the new rate. Quit iCUE / ckb-next / OpenRGB before changing the rate: they
+receive the same replies and may put their own rate back.
+
+On Linux, /dev/hidraw* is only accessible to root by default, so run it with sudo.
+
+Run tests: python3 -m unittest discover -s modules/peripherals/tests -t modules/peripherals/tests -v
+"""
+
+import argparse
+import ctypes
+import os
+import select
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from ctypes import (
+    CFUNCTYPE,
+    POINTER,
+    c_bool,
+    c_char_p,
+    c_double,
+    c_int,
+    c_int32,
+    c_long,
+    c_uint8,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Protocol
+
+DEVICE_NAME = "Corsair M75"
+VENDOR_ID = 0x1B1C
+PRODUCT_ID = 0x1BF0
+COMMAND_USAGE_PAGE = 0xFF42
+COMMAND_USAGE = 0x01
+REPORT_SIZE = 128
+
+# Every request starts with 0x08 and looks like:
+#   [0x08, command, property, 0x00, value low byte, value high byte, zero padding...]
+PACKET_MARKER = 0x08
+CMD_SET = 0x01
+CMD_GET = 0x02
+PROP_POLL_RATE = 0x01
+PROP_MAX_POLL_RATE = 0x96
+
+# The mouse stores the polling rate as a small number, not in Hz.
+VALUE_TO_RATE = {1: 125, 2: 250, 3: 500, 4: 1000, 5: 2000, 6: 4000, 7: 8000}
+# Only the rates that were verified on the M75 can be set.
+RATE_TO_VALUE = {1000: 4, 2000: 5, 4000: 6, 8000: 7}
+
+REPLY_TIMEOUT = 1.0
+RECONNECT_TIMEOUT = 10.0
+# Give the reconnected mouse a moment to finish starting up before talking to it.
+SETTLE_DELAY = 0.5
+
+# Apps that talk to the mouse over the same interface; their traffic would mix with ours.
+CONFLICTING_APPS = {"darwin": ["iCUE"], "linux": ["ckb-next-daemon", "openrgb"]}
+
+
+class MouseError(Exception):
+    pass
+
+
+class Connection(Protocol):
+    def send(self, packet: bytes) -> None: ...
+    def receive(self, timeout: float) -> bytes | None: ...
+    def close(self) -> None: ...
+
+
+@dataclass
+class Found:
+    # Changes whenever the mouse reconnects, which is how a finished rate change is detected.
+    identity: str
+    name: str
+    open: Callable[[], Connection]
+
+
+class Backend(Protocol):
+    def find(self) -> Found | None: ...
+
+
+def build_packet(command: int, prop: int, value: int = 0) -> bytes:
+    packet = bytes([PACKET_MARKER, command, prop, 0x00, value & 0xFF, (value >> 8) & 0xFF])
+    return packet.ljust(REPORT_SIZE, b"\x00")
+
+
+def parse_reply(reply: bytes, command: int) -> int | None:
+    """Return the value carried by a reply to `command`, or None if the report is unrelated.
+
+    Replies look like [0x00, command, status, value (low byte first)...]; status 0 is success.
+    """
+    if len(reply) < 6 or reply[0] != 0x00 or reply[1] != command:
+        return None
+    if reply[2] != 0:
+        raise MouseError(f"the mouse rejected the command (status 0x{reply[2]:02x})")
+    return reply[3] | (reply[4] << 8) | (reply[5] << 16)
+
+
+def describe(value: int) -> str:
+    rate = VALUE_TO_RATE.get(value)
+    return f"{rate} Hz" if rate else f"unknown rate (value {value})"
+
+
+def request(backend: Backend, command: int, prop: int, value: int = 0) -> int:
+    found = backend.find()
+    if found is None:
+        raise MouseError(f"{DEVICE_NAME} not found")
+    connection = found.open()
+    try:
+        connection.send(build_packet(command, prop, value))
+        deadline = time.monotonic() + REPLY_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            reply = connection.receive(remaining)
+            if reply is None:
+                break
+            result = parse_reply(reply, command)
+            if result is not None:
+                return result
+    finally:
+        connection.close()
+    raise MouseError("no reply from the mouse")
+
+
+def wait_for_reconnect(
+    backend: Backend,
+    old_identity: str,
+    timeout: float = RECONNECT_TIMEOUT,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sleep(0.1)
+        found = backend.find()
+        if found is not None and found.identity != old_identity:
+            sleep(SETTLE_DELAY)
+            return True
+    return False
+
+
+def set_rate(backend: Backend, rate: int, sleep: Callable[[float], None] = time.sleep) -> None:
+    value = RATE_TO_VALUE[rate]
+    max_value = request(backend, CMD_GET, PROP_MAX_POLL_RATE)
+    if value > max_value:
+        raise MouseError(f"{rate} Hz is above the mouse's maximum of {describe(max_value)}")
+
+    found = backend.find()
+    if found is None:
+        raise MouseError(f"{DEVICE_NAME} not found")
+    request(backend, CMD_SET, PROP_POLL_RATE, value)
+    # The reply comes before the reconnect; if no reconnect is seen, the read-back below
+    # still tells whether the change took effect.
+    wait_for_reconnect(backend, found.identity, sleep=sleep)
+
+    actual = request(backend, CMD_GET, PROP_POLL_RATE)
+    if actual != value:
+        raise MouseError(f"asked for {rate} Hz but the mouse reports {describe(actual)}")
+
+
+def running_conflicting_apps() -> list[str]:
+    if shutil.which("pgrep") is None:
+        return []
+    platform = "linux" if sys.platform.startswith("linux") else sys.platform
+    return [
+        name
+        for name in CONFLICTING_APPS.get(platform, [])
+        if subprocess.run(["pgrep", "-x", name], check=False, capture_output=True).returncode == 0
+    ]
+
+
+# --- Linux: /dev/hidraw* -------------------------------------------------------------------
+
+
+def top_level_usage(descriptor: bytes) -> tuple[int, int] | None:
+    """Return (usage page, usage) of the first collection in a HID report descriptor.
+
+    A report descriptor is a list of items; each starts with a prefix byte whose low two bits
+    give the data size (0, 1, 2 or 4 bytes), the next two the item type and the top four bits
+    the tag. The interface's purpose is the usage page and usage declared before its first
+    collection.
+    """
+    usage_page: int | None = None
+    usage: int | None = None
+    i = 0
+    while i < len(descriptor):
+        prefix = descriptor[i]
+        if prefix == 0xFE:  # long item: [0xFE, data size, tag, data...]
+            if i + 1 >= len(descriptor):
+                break
+            i += 3 + descriptor[i + 1]
+            continue
+        size = (0, 1, 2, 4)[prefix & 0x03]
+        data = int.from_bytes(descriptor[i + 1 : i + 1 + size], "little")
+        item_type = (prefix >> 2) & 0x03  # 0 main, 1 global, 2 local
+        tag = prefix >> 4
+        if item_type == 1 and tag == 0x0:
+            usage_page = data
+        elif item_type == 2 and tag == 0x0:
+            if size == 4:  # a 4-byte usage carries its own usage page in the upper half
+                usage_page, usage = data >> 16, data & 0xFFFF
+            else:
+                usage = data
+        elif item_type == 0 and tag == 0xA:  # collection
+            if usage_page is None or usage is None:
+                return None
+            return usage_page, usage
+        i += 1 + size
+    return None
+
+
+def is_target_device(uevent: str) -> bool:
+    """Match the HID_ID line of a sysfs uevent file, e.g. HID_ID=0003:00001B1C:00001BF0."""
+    for line in uevent.splitlines():
+        if line.startswith("HID_ID="):
+            try:
+                bus, vendor, product = (int(part, 16) for part in line[7:].split(":"))
+            except ValueError:
+                return False
+            return (bus, vendor, product) == (0x03, VENDOR_ID, PRODUCT_ID)
+    return False
+
+
+class LinuxConnection:
+    def __init__(self, path: Path) -> None:
+        self._fd = os.open(path, os.O_RDWR)
+
+    def send(self, packet: bytes) -> None:
+        # The leading zero tells the kernel this report has no report ID.
+        os.write(self._fd, b"\x00" + packet)
+
+    def receive(self, timeout: float) -> bytes | None:
+        ready, _, _ = select.select([self._fd], [], [], timeout)
+        if not ready:
+            return None
+        return os.read(self._fd, REPORT_SIZE + 1)
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class LinuxBackend:
+    def __init__(self, sysfs: Path = Path("/sys/class/hidraw"), dev: Path = Path("/dev")) -> None:
+        self._sysfs = sysfs
+        self._dev = dev
+
+    def find(self) -> Found | None:
+        for node in sorted(self._sysfs.glob("hidraw*")):
+            device_dir = node / "device"
+            try:
+                uevent = (device_dir / "uevent").read_text()
+                descriptor = (device_dir / "report_descriptor").read_bytes()
+            except OSError:
+                continue
+            if not is_target_device(uevent):
+                continue
+            if top_level_usage(descriptor) != (COMMAND_USAGE_PAGE, COMMAND_USAGE):
+                continue
+            path = self._dev / node.name
+            # The HID device directory name ends in a counter that grows on every reconnect.
+            identity = os.path.realpath(device_dir)
+            return Found(identity, str(path), partial(LinuxConnection, path))
+        return None
+
+
+# --- macOS: IOKit through ctypes -----------------------------------------------------------
+
+IO_RETURN_NAMES = {
+    -536870174: "not permitted",
+    -536870203: "another app has exclusive access to the mouse",
+}
+
+
+def io_error(action: str, result: int) -> MouseError:
+    reason = IO_RETURN_NAMES.get(result, f"IOReturn 0x{result & 0xFFFFFFFF:08x}")
+    return MouseError(f"{action} failed: {reason}")
+
+
+class MacBackend:
+    def __init__(self) -> None:
+        self.iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf, iokit = self.cf, self.iokit
+
+        cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+        cf.CFStringCreateWithCString.restype = c_void_p
+        cf.CFNumberGetValue.argtypes = [c_void_p, c_int, c_void_p]
+        cf.CFNumberGetValue.restype = c_bool
+        cf.CFSetGetCount.argtypes = [c_void_p]
+        cf.CFSetGetCount.restype = c_long
+        cf.CFSetGetValues.argtypes = [c_void_p, POINTER(c_void_p)]
+        cf.CFRunLoopGetCurrent.restype = c_void_p
+        cf.CFRunLoopRunInMode.argtypes = [c_void_p, c_double, c_bool]
+        cf.CFRunLoopRunInMode.restype = c_int32
+
+        iokit.IOHIDManagerCreate.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDManagerCreate.restype = c_void_p
+        iokit.IOHIDManagerSetDeviceMatching.argtypes = [c_void_p, c_void_p]
+        iokit.IOHIDManagerCopyDevices.argtypes = [c_void_p]
+        iokit.IOHIDManagerCopyDevices.restype = c_void_p
+        iokit.IOHIDDeviceGetProperty.argtypes = [c_void_p, c_void_p]
+        iokit.IOHIDDeviceGetProperty.restype = c_void_p
+        iokit.IOHIDDeviceGetService.argtypes = [c_void_p]
+        iokit.IOHIDDeviceGetService.restype = c_uint32
+        iokit.IORegistryEntryGetRegistryEntryID.argtypes = [c_uint32, POINTER(c_uint64)]
+        iokit.IORegistryEntryGetRegistryEntryID.restype = c_int32
+        iokit.IOHIDDeviceOpen.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDDeviceOpen.restype = c_int32
+        iokit.IOHIDDeviceClose.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDDeviceClose.restype = c_int32
+        iokit.IOHIDDeviceSetReport.argtypes = [c_void_p, c_int, c_long, POINTER(c_uint8), c_long]
+        iokit.IOHIDDeviceSetReport.restype = c_int32
+        iokit.IOHIDDeviceScheduleWithRunLoop.argtypes = [c_void_p, c_void_p, c_void_p]
+        iokit.IOHIDDeviceUnscheduleFromRunLoop.argtypes = [c_void_p, c_void_p, c_void_p]
+
+        self.report_callback_type = CFUNCTYPE(
+            None, c_void_p, c_int32, c_void_p, c_int, c_uint32, POINTER(c_uint8), c_long
+        )
+        iokit.IOHIDDeviceRegisterInputReportCallback.argtypes = [
+            c_void_p,
+            POINTER(c_uint8),
+            c_long,
+            self.report_callback_type,
+            c_void_p,
+        ]
+        self.run_loop_mode = c_void_p.in_dll(cf, "kCFRunLoopDefaultMode").value
+        utf8 = 0x08000100
+        self._keys = {
+            key: cf.CFStringCreateWithCString(None, key.encode(), utf8)
+            for key in ("VendorID", "ProductID", "PrimaryUsagePage", "PrimaryUsage")
+        }
+
+    def _int_property(self, device: int, key: str) -> int | None:
+        ref = self.iokit.IOHIDDeviceGetProperty(device, self._keys[key])
+        if not ref:
+            return None
+        value = ctypes.c_int32()
+        sint32 = 3
+        if not self.cf.CFNumberGetValue(ref, sint32, ctypes.byref(value)):
+            return None
+        return value.value
+
+    def find(self) -> Found | None:
+        # Opening a device is what macOS guards, not listing; matching everything is fine here.
+        manager = self.iokit.IOHIDManagerCreate(None, 0)
+        self.iokit.IOHIDManagerSetDeviceMatching(manager, None)
+        device_set = self.iokit.IOHIDManagerCopyDevices(manager)
+        if not device_set:
+            return None
+        count = self.cf.CFSetGetCount(device_set)
+        devices = (ctypes.c_void_p * count)()
+        self.cf.CFSetGetValues(device_set, devices)
+        wanted = (VENDOR_ID, PRODUCT_ID, COMMAND_USAGE_PAGE, COMMAND_USAGE)
+        for device in devices:
+            keys = ("VendorID", "ProductID", "PrimaryUsagePage", "PrimaryUsage")
+            if tuple(self._int_property(device, key) for key in keys) != wanted:
+                continue
+            entry_id = ctypes.c_uint64()
+            service = self.iokit.IOHIDDeviceGetService(device)
+            self.iokit.IORegistryEntryGetRegistryEntryID(service, ctypes.byref(entry_id))
+            return Found(
+                str(entry_id.value),
+                f"IOHIDDevice {entry_id.value:#x}",
+                partial(MacConnection, self, device),
+            )
+        return None
+
+
+class MacConnection:
+    def __init__(self, backend: MacBackend, device: int) -> None:
+        self._backend = backend
+        self._device = device
+        self._replies: list[bytes] = []
+        iokit = backend.iokit
+
+        # Shared (non-exclusive) open, so the mouse keeps working while we talk to it.
+        result = iokit.IOHIDDeviceOpen(device, 0)
+        if result != 0:
+            raise io_error("opening the mouse", result)
+
+        # Kept on self so the callback and buffer outlive this constructor.
+        self._callback = backend.report_callback_type(self._on_report)
+        self._buffer = (ctypes.c_uint8 * REPORT_SIZE)()
+        iokit.IOHIDDeviceRegisterInputReportCallback(
+            device, self._buffer, REPORT_SIZE, self._callback, None
+        )
+        self._run_loop = backend.cf.CFRunLoopGetCurrent()
+        iokit.IOHIDDeviceScheduleWithRunLoop(device, self._run_loop, backend.run_loop_mode)
+
+    def _on_report(self, _ctx, _result, _sender, _type, _report_id, data, length) -> None:
+        self._replies.append(bytes(data[:length]))
+
+    def send(self, packet: bytes) -> None:
+        output_report_type = 1
+        buffer = (ctypes.c_uint8 * len(packet)).from_buffer_copy(packet)
+        result = self._backend.iokit.IOHIDDeviceSetReport(
+            self._device, output_report_type, 0, buffer, len(packet)
+        )
+        if result != 0:
+            raise io_error("sending to the mouse", result)
+
+    def receive(self, timeout: float) -> bytes | None:
+        # Replies are delivered through the run loop, so spin it until one arrives.
+        deadline = time.monotonic() + timeout
+        while not self._replies and (remaining := deadline - time.monotonic()) > 0:
+            self._backend.cf.CFRunLoopRunInMode(
+                self._backend.run_loop_mode, min(remaining, 0.05), True
+            )
+        return self._replies.pop(0) if self._replies else None
+
+    def close(self) -> None:
+        iokit = self._backend.iokit
+        iokit.IOHIDDeviceUnscheduleFromRunLoop(
+            self._device, self._run_loop, self._backend.run_loop_mode
+        )
+        iokit.IOHIDDeviceClose(self._device, 0)
+
+
+# --- command line --------------------------------------------------------------------------
+
+
+def make_backend() -> Backend:
+    if sys.platform == "darwin":
+        return MacBackend()
+    if sys.platform.startswith("linux"):
+        return LinuxBackend()
+    raise MouseError(f"unsupported platform: {sys.platform}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mouse-pollrate",
+        description=f"Show or set the polling rate of a wired {DEVICE_NAME}.",
+    )
+    parser.add_argument(
+        "rate",
+        nargs="?",
+        type=int,
+        choices=sorted(RATE_TO_VALUE),
+        help="polling rate to set, in Hz (omit to show the current rate)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        backend = make_backend()
+        current = request(backend, CMD_GET, PROP_POLL_RATE)
+        if args.rate is None:
+            maximum = request(backend, CMD_GET, PROP_MAX_POLL_RATE)
+            print(f"{DEVICE_NAME}: {describe(current)} (max {describe(maximum)})")
+            return 0
+        if current == RATE_TO_VALUE[args.rate]:
+            print(f"{DEVICE_NAME}: already at {args.rate} Hz")
+            return 0
+        if conflicting := running_conflicting_apps():
+            raise MouseError(
+                f"quit {', '.join(conflicting)} first: it talks to the mouse over the same "
+                "channel and may put its own polling rate back"
+            )
+        set_rate(backend, args.rate)
+        print(f"{DEVICE_NAME}: {describe(current)} -> {args.rate} Hz")
+        return 0
+    except PermissionError as error:
+        script = os.path.abspath(sys.argv[0])
+        rerun = " ".join(["sudo", "python3", script, *(argv or sys.argv[1:])])
+        print(
+            f"mouse-pollrate: permission denied opening {error.filename}\n"
+            f"Run it as root with the system Python: {rerun}",
+            file=sys.stderr,
+        )
+        return 1
+    except MouseError as error:
+        print(f"mouse-pollrate: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
