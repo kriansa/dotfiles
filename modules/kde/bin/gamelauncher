@@ -199,20 +199,22 @@ def restore_poll_rate(previous: int | None) -> None:
         warn(f"could not put the mouse polling rate back to {previous} Hz")
 
 
-def game_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
-    """Return the game's command and environment, running it on CPU_LIST and keeping other programs
-    off those cores."""
-    env = ENV_DEFAULTS | os.environ
+def game_command(argv: list[str]) -> list[str]:
+    """Wrap the game's command so it runs on CPU_LIST, keeping other programs off those cores."""
     if os.environ.get(EXCLUSIVE_CPUS_ENV) != "0":
         if shutil.which("reserve-cores"):
             # reserve-cores replaces itself with the game, so the game is still this launcher's
-            # child. Steam's launch wrapper would move the game into a systemd scope of its own
-            # among the other apps, out of the scope reserve-cores sets aside for it, which ends
-            # the reservation. Steam turns that on for every launch, so it's overridden here.
-            command = ["reserve-cores", CPU_LIST, "--", *argv]
-            return command, env | {"STEAM_LAUNCH_WRAPPER_SCOPE": "0"}
+            # child. Steam's launch wrapper, which runs next with the same process ID, would move
+            # the game into a scope named app-steam-app<id>-<pid> among the other apps, out of the
+            # reserved cores. Giving reserve-cores' scope that very name makes the wrapper's
+            # attempt fail, so it leaves the game in place, still shown as that Steam game.
+            app_id = os.environ.get("SteamAppId", "")
+            prefix = []
+            if app_id.isascii() and app_id.isdigit():
+                prefix = ["--scope-prefix", f"app-steam-app{app_id}"]
+            return ["reserve-cores", *prefix, CPU_LIST, "--", *argv]
         warn("reserve-cores isn't installed, so other programs can still use the game's cores")
-    return ["taskset", "-c", CPU_LIST, *argv], env
+    return ["taskset", "-c", CPU_LIST, *argv]
 
 
 def main(argv: list[str]) -> int:
@@ -272,8 +274,7 @@ def main(argv: list[str]) -> int:
     previous_brightness = set_game_brightness()
     previous_poll_rate = set_game_poll_rate()
     try:
-        command, env = game_command(argv)
-        game = subprocess.Popen(command, env=env)
+        game = subprocess.Popen(game_command(argv), env=ENV_DEFAULTS | os.environ)
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, lambda signum, _: game.send_signal(signum))
         returncode = game.wait()
