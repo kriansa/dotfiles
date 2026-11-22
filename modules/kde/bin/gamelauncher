@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Run a game with KDE Plasma's night light, screen locking and sleep paused, the performance power
-profile on, screens at 40% brightness, the mouse polling at 2000 Hz, and gaming-friendly
-environment defaults.
+profile on, screens at 40% brightness, the mouse polling at 2000 Hz, the game on CPU cores no other
+program may use, and gaming-friendly environment defaults.
+
+The game runs on CPU_LIST through `reserve-cores` (linux module), which keeps every other program
+off those cores until the game and everything it started have exited, even if the launcher crashes.
+`GAMELAUNCHER_EXCLUSIVE_CPUS=0 gamelauncher %command%` only pins the game to those cores instead.
 
 Plasma and the power profile service keep the pauses and the power profile only while the program
 that asked for them stays connected to the bus. This launcher holds those connections for as long
@@ -17,6 +21,7 @@ In Steam, set the game's launch options to: gamelauncher %command%
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -33,7 +38,10 @@ ENV_DEFAULTS = {
     "PROTON_USE_NTSYNC": "1",
 }
 
+# The desktop's performance cores. Everything else runs on the remaining cores while the game runs.
 CPU_LIST = "0-7"
+# Set to 0 to only pin the game to CPU_LIST and let other programs share those cores.
+EXCLUSIVE_CPUS_ENV = "GAMELAUNCHER_EXCLUSIVE_CPUS"
 
 # Shown in Plasma's power applet and in `powerprofilesctl` while the game runs.
 APP_NAME = "gamelauncher"
@@ -190,6 +198,22 @@ def restore_poll_rate(previous: int | None) -> None:
         warn(f"could not put the mouse polling rate back to {previous} Hz")
 
 
+def game_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Return the game's command and environment, running it on CPU_LIST and keeping other programs
+    off those cores."""
+    env = ENV_DEFAULTS | os.environ
+    if os.environ.get(EXCLUSIVE_CPUS_ENV) != "0":
+        if shutil.which("reserve-cores"):
+            # reserve-cores replaces itself with the game, so the game is still this launcher's
+            # child. Steam's launch wrapper would move the game into a systemd scope of its own
+            # among the other apps, out of the scope reserve-cores sets aside for it, which ends
+            # the reservation. Steam turns that on for every launch, so it's overridden here.
+            command = ["reserve-cores", CPU_LIST, "--", *argv]
+            return command, env | {"STEAM_LAUNCH_WRAPPER_SCOPE": "0"}
+        warn("reserve-cores isn't installed, so other programs can still use the game's cores")
+    return ["taskset", "-c", CPU_LIST, *argv], env
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: gamelauncher <program> [args...]", file=sys.stderr)
@@ -247,7 +271,8 @@ def main(argv: list[str]) -> int:
     previous_brightness = set_game_brightness()
     previous_poll_rate = set_game_poll_rate()
     try:
-        game = subprocess.Popen(["taskset", "-c", CPU_LIST, *argv], env=ENV_DEFAULTS | os.environ)
+        command, env = game_command(argv)
+        game = subprocess.Popen(command, env=env)
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, lambda signum, _: game.send_signal(signum))
         returncode = game.wait()
