@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Run a command on CPU cores that no other program may use while it runs.
+
+Usage:
+  reserve-cores <cpu-list> [--] <command> [args...]   e.g. reserve-cores 0-7 -- make -j8
+  reserve-cores --release                             give reserved cores back right away
+
+The command runs pinned to the listed cores, and every other program (your apps, the desktop and
+the system services) is kept on the remaining cores until the command and everything it started
+have exited. Kernel threads and hardware interrupts are not affected and can still use the reserved
+cores.
+
+reserve-cores moves itself into a systemd scope of its own, tells systemd to keep everything else
+off the reserved cores, and then replaces itself with the command, so no extra process stays
+around. A cleanup unit, reserve-cores-release.service, is tied to that scope: once every process in
+the scope has exited, systemd stops the cleanup unit, which gives the cores back. This happens even
+if the command is killed. If the command leaves a program running in the background, the cores stay
+reserved until that program exits too. If the command moves itself into a different scope (Steam's
+launch wrapper does unless STEAM_LAUNCH_WRAPPER_SCOPE=0), the reservation ends right away, and the
+command keeps running pinned to the cores but sharing them.
+
+Only one reservation can exist at a time. While one is active, other commands still run pinned to
+the cores they asked for, but share them.
+
+Every change is undone by a reboot. `reserve-cores --release` undoes them by hand.
+
+This needs a one-time setup, done by the `reserve_dedicated_cores` flag of the base-arch Ansible
+role, followed by logging in again: systemd has to let your user restrict which cores programs use,
+and polkit has to let you restrict the system services without a password. If anything is missing
+or fails, reserve-cores prints a warning and runs the command anyway, pinned to the cores.
+"""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+USAGE = """usage: reserve-cores <cpu-list> [--] <command> [args...]
+       reserve-cores --release"""
+
+# Everything else that runs on the machine, kept off the reserved cores. The first three hold the
+# user's programs and desktop, the last two the system services and systemd itself.
+FENCED_UNITS = (
+    ("--user", "app.slice"),
+    ("--user", "background.slice"),
+    ("--user", "session.slice"),
+    ("--system", "system.slice"),
+    ("--system", "init.scope"),
+)
+
+# The top of the user's systemd tree, next to the fenced slices rather than inside any of them.
+SLICE = "-.slice"
+# Its name is fixed so that it also works as a lock: while it exists, the cores are reserved.
+RELEASE_UNIT = "reserve-cores-release.service"
+
+ONLINE_CPUS = Path("/sys/devices/system/cpu/online")
+# How long to wait for systemd to move this process into its new scope.
+SCOPE_MOVE_TIMEOUT = 1.0
+
+
+class UsageError(Exception):
+    pass
+
+
+def warn(message: str) -> None:
+    print(f"reserve-cores: {message}", file=sys.stderr)
+
+
+def parse_cpu_list(text: str) -> set[int]:
+    """Read a list of CPUs written like "0-3,8,10-11"."""
+    cpus: set[int] = set()
+    for part in text.split(","):
+        first, dash, last = part.partition("-")
+        try:
+            start = int(first)
+            end = int(last) if dash else start
+        except ValueError:
+            raise ValueError(f"invalid CPU list: {text!r}") from None
+        if start < 0 or end < start:
+            raise ValueError(f"invalid CPU list: {text!r}")
+        cpus.update(range(start, end + 1))
+    return cpus
+
+
+def format_cpu_list(cpus: set[int]) -> str:
+    """Write CPUs as a list like "0-3,8,10-11", the format systemd and parse_cpu_list() read."""
+    ranges: list[list[int]] = []
+    for cpu in sorted(cpus):
+        if ranges and cpu == ranges[-1][1] + 1:
+            ranges[-1][1] = cpu
+        else:
+            ranges.append([cpu, cpu])
+    return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in ranges)
+
+
+def parse_args(argv: list[str]) -> tuple[set[int] | None, list[str]]:
+    """Return the CPUs to reserve and the command to run. `--release` gives (None, [])."""
+    if argv == ["--release"]:
+        return None, []
+    if not argv or argv[0].startswith("-"):
+        raise UsageError("missing CPU list")
+    cpu_list, command = argv[0], argv[1:]
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        raise UsageError("missing command")
+    try:
+        return parse_cpu_list(cpu_list), command
+    except ValueError as e:
+        raise UsageError(str(e)) from None
+
+
+def other_cpus(reserved: set[int], online: set[int]) -> set[int]:
+    """Return the CPUs everything else may keep using."""
+    if not reserved <= online:
+        raise UsageError(f"CPUs {format_cpu_list(reserved - online)} aren't online")
+    remaining = online - reserved
+    if not remaining:
+        raise UsageError("at least one CPU has to be left for everything else")
+    return remaining
+
+
+def run(command: list[str]) -> str | None:
+    """Run a command quietly. Returns why it failed, or None if it succeeded."""
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+    except OSError as e:
+        return str(e)
+    if result.returncode != 0:
+        return result.stderr.strip() or f"{command[0]} exited with status {result.returncode}"
+    return None
+
+
+def cpuset_delegated() -> bool:
+    """Whether the user's systemd is allowed to restrict which CPUs their programs use."""
+    uid = os.getuid()
+    controllers = Path(
+        f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+    )
+    try:
+        return "cpuset" in controllers.read_text().split()
+    except OSError:
+        return False
+
+
+def move_into_own_scope() -> str | None:
+    """Move this process into a new systemd scope of its own, and return the scope's name.
+
+    The command later replaces this process, so it ends up in the scope too. A scope of its own lets
+    the command use the reserved cores even though the group of programs it was started from (e.g.
+    Steam's) is kept off them.
+    """
+    pid = os.getpid()
+    scope = f"reserve-cores-{pid}.scope"
+    error = run(
+        # "--" keeps busctl from reading "-.slice" as an option.
+        ["busctl", "--user", "call", "--", "org.freedesktop.systemd1", "/org/freedesktop/systemd1"]
+        + ["org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"]
+        # The unit's name, failing if it already exists, then its 3 properties as (name, type,
+        # value), and no extra units.
+        + [scope, "fail", "3"]
+        + ["PIDs", "au", "1", str(pid)]
+        + ["Slice", "s", SLICE]
+        + ["CollectMode", "s", "inactive-or-failed"]
+        + ["0"]
+    )
+    if error:
+        warn(f"could not create a systemd scope, running pinned only: {error}")
+        return None
+
+    # systemd moves the process a moment after it answers the call.
+    deadline = time.monotonic() + SCOPE_MOVE_TIMEOUT
+    while time.monotonic() < deadline:
+        if Path("/proc/self/cgroup").read_text().rstrip().endswith(f"/{scope}"):
+            return scope
+        time.sleep(0.01)
+    warn(f"systemd didn't move this process into {scope} in time, running pinned only")
+    return None
+
+
+def register_release(scope: str) -> bool:
+    """Make systemd give the cores back once every process in `scope` has exited."""
+    script = os.path.realpath(__file__)
+    error = run(
+        [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--collect",
+            f"--unit={RELEASE_UNIT}",
+            f"--description=Give back the CPU cores reserved for {scope}",
+            "--service-type=oneshot",
+            "--remain-after-exit",
+            "--property",
+            f"BindsTo={scope}",
+            "--property",
+            f"After={scope}",
+            "--property",
+            f'ExecStop="{script}" --release',
+            "true",
+        ]
+    )
+    if error is None:
+        return True
+    if run(["systemctl", "--user", "is-active", "--quiet", RELEASE_UNIT]) is None:
+        warn("the cores are already reserved by another command, running pinned only")
+    else:
+        warn(f"could not set up giving the cores back, running pinned only: {error}")
+    return False
+
+
+def set_allowed_cpus(manager: str, unit: str, cpus: str) -> str | None:
+    """Limit `unit` to `cpus` until the next reboot. An empty `cpus` allows every CPU again."""
+    return run(
+        [
+            "systemctl",
+            manager,
+            "--no-ask-password",
+            "set-property",
+            "--runtime",
+            unit,
+            f"AllowedCPUs={cpus}",
+        ]
+    )
+
+
+def reserve(remaining: set[int]) -> None:
+    """Keep everything else on `remaining`, printing a warning for each part that fails."""
+    if not cpuset_delegated():
+        warn(
+            "systemd doesn't let this user restrict which CPUs programs use, running pinned only."
+            " Enable reserve_dedicated_cores in the base-arch Ansible role, then log in again."
+        )
+        return
+    scope = move_into_own_scope()
+    # Only fence the others once the command is out of their way, or it would be fenced off its
+    # own cores. The release has to be in place first, so the fence never stays up by itself.
+    if scope is None or not register_release(scope):
+        return
+    cpus = format_cpu_list(remaining)
+    for manager, unit in FENCED_UNITS:
+        error = set_allowed_cpus(manager, unit, cpus)
+        if error:
+            warn(f"could not keep {unit} off the reserved cores, running anyway: {error}")
+
+
+def release() -> int:
+    failed = False
+    for manager, unit in FENCED_UNITS:
+        error = set_allowed_cpus(manager, unit, "")
+        if error:
+            warn(
+                f"could not give the reserved cores back to {unit}: {error}\n"
+                f"  To do it by hand: systemctl {manager} set-property --runtime {unit} AllowedCPUs="
+            )
+            failed = True
+    return 1 if failed else 0
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    try:
+        reserved, command = parse_args(argv)
+        if reserved is None:
+            return release()
+        remaining = other_cpus(reserved, parse_cpu_list(ONLINE_CPUS.read_text().strip()))
+    except UsageError as e:
+        print(f"reserve-cores: {e}\n{USAGE}", file=sys.stderr)
+        return 2
+
+    reserve(remaining)
+    try:
+        os.sched_setaffinity(0, reserved)
+    except OSError as e:
+        warn(f"could not pin to CPUs {format_cpu_list(reserved)}, running unpinned: {e}")
+
+    sys.stderr.flush()
+    try:
+        os.execvp(command[0], command)
+    except OSError as e:
+        print(f"reserve-cores: {command[0]}: {e.strerror}", file=sys.stderr)
+        return 127 if isinstance(e, FileNotFoundError) else 126
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
