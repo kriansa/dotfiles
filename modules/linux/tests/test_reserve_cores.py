@@ -68,25 +68,54 @@ class OtherCpusTest(unittest.TestCase):
 class ParseArgsTest(unittest.TestCase):
     def test_with_separator(self):
         self.assertEqual(
-            rc.parse_args(["0-7", "--", "make", "-j8"]), ({*range(8)}, ["make", "-j8"])
+            rc.parse_args(["0-7", "--", "make", "-j8"]),
+            rc.Args({*range(8)}, ["make", "-j8"], "reserve-cores"),
         )
 
     def test_without_separator(self):
-        self.assertEqual(rc.parse_args(["0-1", "make", "-j8"]), ({0, 1}, ["make", "-j8"]))
+        self.assertEqual(
+            rc.parse_args(["0-1", "make", "-j8"]), rc.Args({0, 1}, ["make", "-j8"], "reserve-cores")
+        )
 
     def test_only_first_separator_is_dropped(self):
-        self.assertEqual(rc.parse_args(["0", "--", "--", "x"]), ({0}, ["--", "x"]))
+        self.assertEqual(
+            rc.parse_args(["0", "--", "--", "x"]), rc.Args({0}, ["--", "x"], "reserve-cores")
+        )
 
     def test_release(self):
-        self.assertEqual(rc.parse_args(["--release"]), (None, []))
+        self.assertEqual(rc.parse_args(["--release"]).cpus, None)
+
+    def test_scope_prefix(self):
+        self.assertEqual(
+            rc.parse_args(["--scope-prefix", "app-steam-app123", "0-7", "--", "game"]),
+            rc.Args({*range(8)}, ["game"], "app-steam-app123"),
+        )
+
+    def test_rejects_bad_scope_prefix(self):
+        for argv in (
+            ["--scope-prefix"],
+            ["--scope-prefix", "", "0-7", "game"],
+            ["--scope-prefix", "a/b", "0-7", "game"],
+            ["--scope-prefix", "a b", "0-7", "game"],
+            ["--scope-prefix", "a" * 241, "0-7", "game"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(rc.UsageError):
+                rc.parse_args(argv)
+
+    def test_scope_prefix_only_before_cpu_list(self):
+        # After the CPU list, --scope-prefix belongs to the command.
+        self.assertEqual(
+            rc.parse_args(["0", "--scope-prefix", "x"]),
+            rc.Args({0}, ["--scope-prefix", "x"], "reserve-cores"),
+        )
 
     def test_rejects_missing_command(self):
-        for argv in (["0-7"], ["0-7", "--"]):
+        for argv in (["0-7"], ["0-7", "--"], ["--scope-prefix", "x", "0-7"]):
             with self.subTest(argv=argv), self.assertRaises(rc.UsageError):
                 rc.parse_args(argv)
 
     def test_rejects_missing_cpu_list(self):
-        for argv in ([], ["--", "make"], ["--release", "make"]):
+        for argv in ([], ["--", "make"], ["--release", "make"], ["--scope-prefix", "x"]):
             with self.subTest(argv=argv), self.assertRaises(rc.UsageError):
                 rc.parse_args(argv)
 

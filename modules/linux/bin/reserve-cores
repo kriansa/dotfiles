@@ -2,8 +2,9 @@
 """Run a command on CPU cores that no other program may use while it runs.
 
 Usage:
-  reserve-cores <cpu-list> [--] <command> [args...]   e.g. reserve-cores 0-7 -- make -j8
-  reserve-cores --release                             give reserved cores back right away
+  reserve-cores [--scope-prefix <prefix>] <cpu-list> [--] <command> [args...]
+                            e.g. reserve-cores 0-7 -- make -j8
+  reserve-cores --release   give reserved cores back right away
 
 The command runs pinned to the listed cores, and every other program (your apps, the desktop and
 the system services) is kept on the remaining cores until the command and everything it started
@@ -15,9 +16,15 @@ off the reserved cores, and then replaces itself with the command, so no extra p
 around. A cleanup unit, reserve-cores-release.service, is tied to that scope: once every process in
 the scope has exited, systemd stops the cleanup unit, which gives the cores back. This happens even
 if the command is killed. If the command leaves a program running in the background, the cores stay
-reserved until that program exits too. If the command moves itself into a different scope (Steam's
-launch wrapper does unless STEAM_LAUNCH_WRAPPER_SCOPE=0), the reservation ends right away, and the
-command keeps running pinned to the cores but sharing them.
+reserved until that program exits too. If the command moves itself into a different scope, the
+reservation ends right away, and the command keeps running pinned to the cores but sharing them.
+
+The scope is named <prefix>-<pid>.scope, where <pid> is reserve-cores' own process ID, which the
+command keeps after replacing it. The prefix is reserve-cores unless `--scope-prefix` sets it,
+for example to match the name another launcher gives the scopes it creates. systemd tools and the
+desktop then still tell which app the command is, and a launcher in the command that tries to
+create its usual scope finds the name taken (Steam's launch wrapper then leaves the command where
+it is).
 
 Only one reservation can exist at a time. While one is active, other commands still run pinned to
 the cores they asked for, but share them.
@@ -31,13 +38,20 @@ or fails, reserve-cores prints a warning and runs the command anyway, pinned to 
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
-USAGE = """usage: reserve-cores <cpu-list> [--] <command> [args...]
+USAGE = """usage: reserve-cores [--scope-prefix <prefix>] <cpu-list> [--] <command> [args...]
        reserve-cores --release"""
+
+DEFAULT_SCOPE_PREFIX = "reserve-cores"
+# The characters systemd allows in unit names. The length limit leaves room for the process ID
+# and .scope within systemd's 255 characters.
+SCOPE_PREFIX = re.compile(r"[A-Za-z0-9:_.\\-]{1,240}")
 
 # Everything else that runs on the machine, kept off the reserved cores. The first three hold the
 # user's programs and desktop, the last two the system services and systemd itself.
@@ -94,10 +108,21 @@ def format_cpu_list(cpus: set[int]) -> str:
     return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in ranges)
 
 
-def parse_args(argv: list[str]) -> tuple[set[int] | None, list[str]]:
-    """Return the CPUs to reserve and the command to run. `--release` gives (None, [])."""
+class Args(NamedTuple):
+    # None means `--release`.
+    cpus: set[int] | None
+    command: list[str]
+    scope_prefix: str
+
+
+def parse_args(argv: list[str]) -> Args:
     if argv == ["--release"]:
-        return None, []
+        return Args(None, [], DEFAULT_SCOPE_PREFIX)
+    scope_prefix = DEFAULT_SCOPE_PREFIX
+    if argv[:1] == ["--scope-prefix"]:
+        if len(argv) < 2 or not SCOPE_PREFIX.fullmatch(argv[1]):
+            raise UsageError("--scope-prefix needs a valid unit name prefix")
+        scope_prefix, argv = argv[1], argv[2:]
     if not argv or argv[0].startswith("-"):
         raise UsageError("missing CPU list")
     cpu_list, command = argv[0], argv[1:]
@@ -106,7 +131,7 @@ def parse_args(argv: list[str]) -> tuple[set[int] | None, list[str]]:
     if not command:
         raise UsageError("missing command")
     try:
-        return parse_cpu_list(cpu_list), command
+        return Args(parse_cpu_list(cpu_list), command, scope_prefix)
     except ValueError as e:
         raise UsageError(str(e)) from None
 
@@ -144,15 +169,14 @@ def cpuset_delegated() -> bool:
         return False
 
 
-def move_into_own_scope() -> str | None:
-    """Move this process into a new systemd scope of its own, and return the scope's name.
+def move_into_own_scope(scope: str) -> bool:
+    """Move this process into a new systemd scope of its own, named `scope`.
 
     The command later replaces this process, so it ends up in the scope too. A scope of its own lets
     the command use the reserved cores even though the group of programs it was started from (e.g.
     Steam's) is kept off them.
     """
     pid = os.getpid()
-    scope = f"reserve-cores-{pid}.scope"
     error = run(
         # "--" keeps busctl from reading "-.slice" as an option.
         ["busctl", "--user", "call", "--", "org.freedesktop.systemd1", "/org/freedesktop/systemd1"]
@@ -166,17 +190,17 @@ def move_into_own_scope() -> str | None:
         + ["0"]
     )
     if error:
-        warn(f"could not create a systemd scope, running pinned only: {error}")
-        return None
+        warn(f"could not create the systemd scope {scope}, running pinned only: {error}")
+        return False
 
     # systemd moves the process a moment after it answers the call.
     deadline = time.monotonic() + SCOPE_MOVE_TIMEOUT
     while time.monotonic() < deadline:
         if Path("/proc/self/cgroup").read_text().rstrip().endswith(f"/{scope}"):
-            return scope
+            return True
         time.sleep(0.01)
     warn(f"systemd didn't move this process into {scope} in time, running pinned only")
-    return None
+    return False
 
 
 def register_release(scope: str) -> bool:
@@ -225,7 +249,7 @@ def set_allowed_cpus(manager: str, unit: str, cpus: str) -> str | None:
     )
 
 
-def reserve(remaining: set[int]) -> None:
+def reserve(remaining: set[int], scope: str) -> None:
     """Keep everything else on `remaining`, printing a warning for each part that fails."""
     if not cpuset_delegated():
         warn(
@@ -233,10 +257,9 @@ def reserve(remaining: set[int]) -> None:
             " Enable reserve_dedicated_cores in the base-arch Ansible role, then log in again."
         )
         return
-    scope = move_into_own_scope()
     # Only fence the others once the command is out of their way, or it would be fenced off its
     # own cores. The release has to be in place first, so the fence never stays up by itself.
-    if scope is None or not register_release(scope):
+    if not move_into_own_scope(scope) or not register_release(scope):
         return
     cpus = format_cpu_list(remaining)
     for manager, unit in FENCED_UNITS:
@@ -263,7 +286,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 0
     try:
-        reserved, command = parse_args(argv)
+        reserved, command, scope_prefix = parse_args(argv)
         if reserved is None:
             return release()
         remaining = other_cpus(reserved, parse_cpu_list(ONLINE_CPUS.read_text().strip()))
@@ -271,7 +294,7 @@ def main(argv: list[str]) -> int:
         print(f"reserve-cores: {e}\n{USAGE}", file=sys.stderr)
         return 2
 
-    reserve(remaining)
+    reserve(remaining, f"{scope_prefix}-{os.getpid()}.scope")
     try:
         os.sched_setaffinity(0, reserved)
     except OSError as e:
