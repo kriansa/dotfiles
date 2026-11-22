@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Run a game with KDE Plasma's night light, screen locking and sleep paused, the performance power
-profile on, screens at 40% brightness, and gaming-friendly environment defaults.
+profile on, screens at 40% brightness, the mouse polling at 2000 Hz, and gaming-friendly
+environment defaults.
 
 Plasma and the power profile service keep the pauses and the power profile only while the program
 that asked for them stays connected to the bus. This launcher holds those connections for as long
 as the game runs, so they go back to how they were as soon as the game exits, even if the launcher
-itself crashes or is killed. Brightness has no such mechanism: the launcher puts it back itself
-after the game exits, so if the launcher crashes or is force-killed (SIGKILL), the screens stay at
-40%. If any of these can't be set up, the launcher prints a warning and runs the game anyway.
+itself crashes or is killed. Brightness and the mouse polling rate have no such mechanism: the
+launcher puts them back itself after the game exits, so if the launcher crashes or is force-killed
+(SIGKILL), the screens stay at 40% and the mouse at 2000 Hz. If any of these can't be set up, the
+launcher prints a warning and runs the game anyway.
 
 Usage: gamelauncher <program> [args...]
 In Steam, set the game's launch options to: gamelauncher %command%
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -30,7 +33,7 @@ ENV_DEFAULTS = {
     "PROTON_USE_NTSYNC": "1",
 }
 
-CPU_LIST = "2-7"
+CPU_LIST = "0-7"
 
 # Shown in Plasma's power applet and in `powerprofilesctl` while the game runs.
 APP_NAME = "gamelauncher"
@@ -43,6 +46,9 @@ BRIGHTNESS_PATH = "/org/kde/ScreenBrightness"
 DISPLAY_INTERFACE = "org.kde.ScreenBrightness.Display"
 # Tells Plasma to change the brightness without showing its brightness pop-up.
 SUPPRESS_BRIGHTNESS_POPUP = 0x1
+
+# Mouse polling rate, in Hz, while the game runs. Set with mouse-pollrate (peripherals module).
+GAME_POLL_RATE = 2000
 
 
 def warn(message: str) -> None:
@@ -148,6 +154,42 @@ def restore_brightness(previous: list[tuple[str, int, int]]) -> None:
             warn(f"could not restore the brightness of {path} to {percent}%: {e.message}")
 
 
+def set_game_poll_rate() -> int | None:
+    """Switch the mouse to GAME_POLL_RATE.
+
+    Returns the rate it was at before, for restore_poll_rate(), or None if there is nothing to put
+    back.
+    """
+    try:
+        result = subprocess.run(
+            ["mouse-pollrate", "--json", str(GAME_POLL_RATE)],
+            check=False,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as e:
+        warn(f"could not switch the mouse polling rate, launching anyway: {e}")
+        return None
+    if result.returncode != 0:
+        # mouse-pollrate has already printed the reason.
+        warn("could not switch the mouse polling rate, launching anyway")
+        return None
+    previous = json.loads(result.stdout)["previous_rate"]
+    if previous is None:
+        warn("the mouse's previous polling rate is unknown, so it won't be put back")
+    return None if previous == GAME_POLL_RATE else previous
+
+
+def restore_poll_rate(previous: int | None) -> None:
+    if previous is None:
+        return
+    result = subprocess.run(
+        ["mouse-pollrate", str(previous)], check=False, stdout=subprocess.DEVNULL
+    )
+    if result.returncode != 0:
+        warn(f"could not put the mouse polling rate back to {previous} Hz")
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: gamelauncher <program> [args...]", file=sys.stderr)
@@ -203,6 +245,7 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGINT, lambda *_: None)
 
     previous_brightness = set_game_brightness()
+    previous_poll_rate = set_game_poll_rate()
     try:
         game = subprocess.Popen(["taskset", "-c", CPU_LIST, *argv], env=ENV_DEFAULTS | os.environ)
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -210,6 +253,7 @@ def main(argv: list[str]) -> int:
         returncode = game.wait()
     finally:
         restore_brightness(previous_brightness)
+        restore_poll_rate(previous_poll_rate)
 
     del connections
     # A game killed by a signal reports it as a negative number; shells report it as 128 + N.
