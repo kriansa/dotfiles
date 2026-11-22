@@ -1,0 +1,13 @@
+---
+- name: let the logged-in user change the corsair m75 settings without root
+  become: true
+  notify: reload udev hidraw rules
+  ansible.builtin.copy:
+    dest: /etc/udev/rules.d/70-corsair-m75.rules
+    content: |
+      # Gives the user at the machine access to the Corsair M75's settings channel (USB
+      # interface 1), so mouse-pollrate works without sudo. The other interfaces carry
+      # pointer and keystroke input and stay root-only. Must sort before 73-seat-late.rules,
+      # which is where the uaccess tag is turned into a file permission.
+      SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1bf0", \
+        ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess"

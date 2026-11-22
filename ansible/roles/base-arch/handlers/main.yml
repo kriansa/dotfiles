@@ -22,6 +22,10 @@
   become: true
   ansible.builtin.shell: systemd-hwdb update && udevadm trigger
 
+- name: reload udev hidraw rules
+  become: true
+  ansible.builtin.shell: udevadm control --reload && udevadm trigger --subsystem-match=hidraw
+
 - name: restart systemd-journald
   become: true
   ansible.builtin.service: name=systemd-journald state=restarted

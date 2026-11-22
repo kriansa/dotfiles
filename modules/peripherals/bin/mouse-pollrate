@@ -17,7 +17,9 @@ After a change the mouse disconnects and reconnects (under a second) so the comp
 picks up the new rate. Quit iCUE / ckb-next / OpenRGB before changing the rate: they
 receive the same replies and may put their own rate back.
 
-On Linux, /dev/hidraw* is only accessible to root by default, so run it with sudo.
+On Linux, /dev/hidraw* is only accessible to root by default. The udev rule installed by the
+Ansible base-arch role (/etc/udev/rules.d/70-corsair-m75.rules) gives the logged-in user access
+to the mouse's settings channel; without it, run this with sudo.
 
 Run tests: python3 -m unittest discover -s modules/peripherals/tests -t modules/peripherals/tests -v
 """
@@ -484,7 +486,9 @@ def main(argv: list[str] | None = None) -> int:
         rerun = " ".join(["sudo", "python3", script, *(argv or sys.argv[1:])])
         print(
             f"mouse-pollrate: permission denied opening {error.filename}\n"
-            f"Run it as root with the system Python: {rerun}",
+            "Install the udev rule from the Ansible base-arch role "
+            "(/etc/udev/rules.d/70-corsair-m75.rules),\n"
+            f"or run it as root with the system Python: {rerun}",
             file=sys.stderr,
         )
         return 1
