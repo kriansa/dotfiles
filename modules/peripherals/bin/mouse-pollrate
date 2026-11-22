@@ -8,6 +8,12 @@
 Usage:
   mouse-pollrate          show the current and maximum polling rate
   mouse-pollrate 2000     set the polling rate (1000, 2000, 4000 or 8000 Hz)
+  mouse-pollrate --json   show the rates as JSON: {"rate": 2000, "max_rate": 8000}
+  mouse-pollrate --json 2000
+                          set the rate and print JSON: {"previous_rate": 1000, "rate": 2000}
+
+In JSON, rates are in Hz, or null when the mouse reports a rate this tool doesn't know. Errors
+are always printed as plain text on stderr, with exit status 1.
 
 The mouse is configured the same way Corsair's iCUE does it: by exchanging 128-byte HID
 reports on the mouse's Corsair-specific interface (usage page 0xFF42, usage 1), using the
@@ -26,6 +32,7 @@ Run tests: python3 -m unittest discover -s modules/peripherals/tests -t modules/
 
 import argparse
 import ctypes
+import json
 import os
 import select
 import shutil
@@ -461,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=sorted(RATE_TO_VALUE),
         help="polling rate to set, in Hz (omit to show the current rate)",
     )
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
     args = parser.parse_args(argv)
 
     try:
@@ -468,18 +476,26 @@ def main(argv: list[str] | None = None) -> int:
         current = request(backend, CMD_GET, PROP_POLL_RATE)
         if args.rate is None:
             maximum = request(backend, CMD_GET, PROP_MAX_POLL_RATE)
-            print(f"{DEVICE_NAME}: {describe(current)} (max {describe(maximum)})")
+            if args.json:
+                rates = {"rate": VALUE_TO_RATE.get(current), "max_rate": VALUE_TO_RATE.get(maximum)}
+                print(json.dumps(rates))
+            else:
+                print(f"{DEVICE_NAME}: {describe(current)} (max {describe(maximum)})")
             return 0
-        if current == RATE_TO_VALUE[args.rate]:
+        changed = current != RATE_TO_VALUE[args.rate]
+        if changed:
+            if conflicting := running_conflicting_apps():
+                raise MouseError(
+                    f"quit {', '.join(conflicting)} first: it talks to the mouse over the same "
+                    "channel and may put its own polling rate back"
+                )
+            set_rate(backend, args.rate)
+        if args.json:
+            print(json.dumps({"previous_rate": VALUE_TO_RATE.get(current), "rate": args.rate}))
+        elif changed:
+            print(f"{DEVICE_NAME}: {describe(current)} -> {args.rate} Hz")
+        else:
             print(f"{DEVICE_NAME}: already at {args.rate} Hz")
-            return 0
-        if conflicting := running_conflicting_apps():
-            raise MouseError(
-                f"quit {', '.join(conflicting)} first: it talks to the mouse over the same "
-                "channel and may put its own polling rate back"
-            )
-        set_rate(backend, args.rate)
-        print(f"{DEVICE_NAME}: {describe(current)} -> {args.rate} Hz")
         return 0
     except PermissionError as error:
         script = os.path.abspath(sys.argv[0])

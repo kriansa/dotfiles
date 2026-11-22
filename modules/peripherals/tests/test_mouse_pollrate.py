@@ -8,12 +8,17 @@ Run: python3 -m unittest discover -s modules/peripherals/tests -t modules/periph
 # The tool is loaded dynamically by path, so its symbols are not statically resolvable by mypy.
 # mypy: ignore-errors
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
+from unittest import mock
 
 # Don't write a .pyc into modules/peripherals/bin/__pycache__ - dotup links everything under a
 # module's bin/, and that cache dir is not a tool to put on PATH.
@@ -190,10 +195,58 @@ class SetRateTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def run_main(self, mouse, argv):
+        """Run the command line against `mouse` and return (exit status, printed output)."""
+        output = io.StringIO()
+        with (
+            mock.patch.object(mp, "make_backend", return_value=mouse),
+            mock.patch.object(mp, "running_conflicting_apps", return_value=[]),
+            mock.patch.object(mp, "set_rate", partial(mp.set_rate, sleep=no_sleep)),
+            contextlib.redirect_stdout(output),
+        ):
+            status = mp.main(argv)
+        return status, output.getvalue()
+
     def test_rejects_untested_rate(self):
         with self.assertRaises(SystemExit) as raised:
             mp.main(["500"])
         self.assertEqual(raised.exception.code, 2)
+
+    def test_json_show(self):
+        status, output = self.run_main(FakeMouse(rate=5, max_rate=7), ["--json"])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), {"rate": 2000, "max_rate": 8000})
+
+    def test_json_show_unknown_rate_is_null(self):
+        status, output = self.run_main(FakeMouse(rate=9, max_rate=7), ["--json"])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), {"rate": None, "max_rate": 8000})
+
+    def test_json_set(self):
+        mouse = FakeMouse(rate=4)
+        status, output = self.run_main(mouse, ["--json", "2000"])
+        self.assertEqual(status, 0)
+        self.assertEqual(mouse.rate, 5)
+        self.assertEqual(json.loads(output), {"previous_rate": 1000, "rate": 2000})
+
+    def test_json_set_when_already_at_rate(self):
+        mouse = FakeMouse(rate=5)
+        status, output = self.run_main(mouse, ["--json", "2000"])
+        self.assertEqual(status, 0)
+        self.assertNotIn(mp.CMD_SET, [packet[1] for packet in mouse.sent])
+        self.assertEqual(json.loads(output), {"previous_rate": 2000, "rate": 2000})
+
+    def test_error_is_plain_text_on_stderr_with_json(self):
+        class NoMouse:
+            def find(self):
+                return None
+
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status, output = self.run_main(NoMouse(), ["--json"])
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertIn("not found", errors.getvalue())
 
 
 if __name__ == "__main__":
