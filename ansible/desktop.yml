@@ -12,6 +12,7 @@
     install_amd_drivers: true
     install_nvidia_drivers: false
     enable_bluetooth: true
+    reserve_dedicated_cores: true
     cpu_brand: intel
 
     root_partition: /dev/vg1/root

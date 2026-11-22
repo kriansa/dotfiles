@@ -1,0 +1,17 @@
+// Lets wheel users change the resource settings of system.slice and init.scope without a password.
+// reserve-cores uses this to keep the system services off the CPU cores it reserves for a workload,
+// and to give those cores back afterwards. Other settings of these two units can be changed too,
+// which at worst lets a wheel user slow the system down, not gain any privilege.
+//
+// See the polkit(8) man page for more information
+// about configuring polkit.
+
+polkit.addRule(function(action, subject) {
+    var unit = action.lookup("unit");
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("verb") == "set-property" &&
+        (unit == "system.slice" || unit == "init.scope") &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

@@ -66,3 +66,34 @@
       [Manager]
       DefaultTimeoutStartSec=15s
       DefaultTimeoutStopSec=15s
+
+# The next tasks let a user reserve CPU cores for one workload (see the reserve-cores script): their
+# own programs and the system services are kept off those cores while it runs.
+- name: create systemd directory for user manager overrides
+  become: true
+  when: reserve_dedicated_cores == true
+  ansible.builtin.file:
+    state: directory
+    mode: "0755"
+    dest: /etc/systemd/system/user@.service.d
+
+- name: let each user's systemd restrict which CPU cores their programs use
+  become: true
+  when: reserve_dedicated_cores == true
+  notify: reload systemd
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/user@.service.d/10-delegate-cpuset.conf
+    mode: "0644"
+    content: |
+      # Hands the cpuset controller to each user's systemd, so their units can use AllowedCPUs=.
+      # Takes effect the next time the user logs in.
+      [Service]
+      Delegate=cpuset
+
+- name: let wheel users keep system services off reserved CPU cores without a password
+  become: true
+  when: reserve_dedicated_cores == true
+  ansible.builtin.copy:
+    src: 56-reserve-dedicated-cores.rules
+    dest: /etc/polkit-1/rules.d/56-reserve-dedicated-cores.rules
+    mode: "0644"

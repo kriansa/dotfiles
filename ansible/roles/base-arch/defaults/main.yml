@@ -35,3 +35,7 @@ install_amd_drivers: false
 
 # Enable bluetooth?
 enable_bluetooth: false
+
+# Let users reserve CPU cores for one workload, keeping every other program off them (see the
+# reserve-cores script)?
+reserve_dedicated_cores: false
