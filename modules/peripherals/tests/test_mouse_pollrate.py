@@ -207,10 +207,17 @@ class CommandLineTests(unittest.TestCase):
             status = mp.main(argv)
         return status, output.getvalue()
 
-    def test_rejects_untested_rate(self):
+    def test_rejects_rate_the_mouse_has_no_setting_for(self):
         with self.assertRaises(SystemExit) as raised:
-            mp.main(["500"])
+            mp.main(["3000"])
         self.assertEqual(raised.exception.code, 2)
+
+    def test_sets_rate_below_1000(self):
+        mouse = FakeMouse(rate=4, max_rate=7)
+        status, output = self.run_main(mouse, ["--json", "125"])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), {"previous_rate": 1000, "rate": 125})
+        self.assertEqual(mouse.rate, 1)
 
     def test_json_show(self):
         status, output = self.run_main(FakeMouse(rate=5, max_rate=7), ["--json"])

@@ -7,7 +7,7 @@
 
 Usage:
   mouse-pollrate          show the current and maximum polling rate
-  mouse-pollrate 2000     set the polling rate (1000, 2000, 4000 or 8000 Hz)
+  mouse-pollrate 2000     set the polling rate (125, 250, 500, 1000, 2000, 4000 or 8000 Hz)
   mouse-pollrate --json   show the rates as JSON: {"rate": 2000, "max_rate": 8000}
   mouse-pollrate --json 2000
                           set the rate and print JSON: {"previous_rate": 1000, "rate": 2000}
@@ -74,10 +74,10 @@ CMD_GET = 0x02
 PROP_POLL_RATE = 0x01
 PROP_MAX_POLL_RATE = 0x96
 
-# The mouse stores the polling rate as a small number, not in Hz.
+# The mouse stores the polling rate as a small number, not in Hz. Each step halves the time
+# between USB reports, which is why only these rates exist.
 VALUE_TO_RATE = {1: 125, 2: 250, 3: 500, 4: 1000, 5: 2000, 6: 4000, 7: 8000}
-# Only the rates that were verified on the M75 can be set.
-RATE_TO_VALUE = {1000: 4, 2000: 5, 4000: 6, 8000: 7}
+RATE_TO_VALUE = {rate: value for value, rate in VALUE_TO_RATE.items()}
 
 REPLY_TIMEOUT = 1.0
 RECONNECT_TIMEOUT = 10.0
