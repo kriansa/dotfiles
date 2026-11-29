@@ -1,0 +1,1235 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Remap keys on RongYuan-based keyboards (such as the Attack Shark X82HE) from a config file.
+
+Usage:
+  keyboard-keymap info                  list connected keyboards: model, firmware, OS mode, profile
+  keyboard-keymap show [--profile N] [--layer NAME ...]
+                                        print the keymap with key and action names
+  keyboard-keymap diff                  show what `apply` would change
+  keyboard-keymap apply [--yes]         write the config to the keyboard(s), after confirmation
+  keyboard-keymap backup [--out DIR]    save every keymap table of every profile
+  keyboard-keymap restore DIR [--yes]   put a backup back
+  keyboard-keymap factory-reset [--yes] reset the keyboard like qmk.top's "Restore Factory
+                                        Settings" (takes a backup first)
+
+The keyboard stores its keymaps itself, so a remap keeps working on any computer, including
+macOS, without this tool. Each onboard profile (0-3) has three tables that can be configured:
+
+  base     what each key sends
+  fn-win   what each key sends with Fn held, in Windows mode
+  fn-mac   the same for Mac mode. In Mac mode the F-row is swapped like on Apple keyboards:
+           F1-F12 use this table without Fn, and Fn+F-key sends the plain F-key.
+
+An empty entry silences the key in `base` ("disabled") but means "use the base table" in the Fn
+tables ("none").
+
+Config: ~/.config/keyboard-keymap/config.toml (or --config PATH). Only listed keys are changed:
+
+  [[keyboards]]
+  dev_id = 3086              # the model number the keyboard reports; see `info`
+  selected_profile = 0       # optional: make this profile the active one
+
+  [[keyboards.profiles]]
+  id = 0
+
+  [keyboards.profiles.layers.fn-mac]
+  f4 = "launch-b"
+
+Actions:
+  key names           a, f4, left-ctrl, page-up, kp-1, ...; aliases ctrl, shift, alt/option,
+                      gui/cmd/super/win
+  two-key combos      ctrl+up, cmd+space
+  media keys          launch-a, launch-b, mute, volume-up, volume-down, play-pause, next-track,
+                      prev-track, screen-brightness-up, screen-brightness-down, ...
+                      or any media-key code as consumer:0x2a2
+  keyboard functions  backlight-up, backlight-down, backlight-toggle, fn-lock, os-mac, ...
+  none / disabled     see above
+  raw:a,b,c,d         the four stored bytes, for anything without a name
+
+The keyboard is configured the way its web configurator (qmk.top) does it: 64-byte HID feature
+reports on the keyboard's settings interface (usage page 0xFFFF, usage 2). Close qmk.top first;
+two programs talking to the keyboard at once get each other's replies. Every table is read
+twice and compared to catch that, and every write is read back and checked.
+
+On Linux, /dev/hidraw* is only accessible to root by default. The udev rule installed by the
+Ansible base-arch role (/etc/udev/rules.d/70-attack-shark-x82he.rules) gives the logged-in user
+access to the X82HE's settings channel.
+
+Run tests: python3 -m unittest discover -s modules/peripherals/tests -t modules/peripherals/tests -v
+"""
+
+import argparse
+import contextlib
+import ctypes
+import datetime
+import fcntl
+import json
+import os
+import sys
+import time
+import tomllib
+from collections.abc import Callable, Iterable
+from ctypes import (
+    POINTER,
+    c_bool,
+    c_char_p,
+    c_int,
+    c_int32,
+    c_long,
+    c_uint8,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any, Protocol
+
+VENDOR_ID = 0x3151  # RongYuan; shared by many keyboard brands
+SETTINGS_USAGE_PAGE = 0xFFFF
+SETTINGS_USAGE = 0x02
+REPORT_SIZE = 64
+
+# Command numbers. Reads are the matching write number with the high bit set.
+CMD_FACTORY_RESET = 0x01
+CMD_SET_PROFILE = 0x04
+CMD_SET_KEYMATRIX = 0x0A
+CMD_SET_FN = 0x10
+CMD_GET_PROFILE = 0x84
+CMD_GET_KBOPTION = 0x89
+CMD_GET_KEYMATRIX = 0x8A
+CMD_GET_INFO = 0x8F
+CMD_GET_FN = 0x90
+
+PROFILES = range(4)
+PAGES = 8  # a table is read in 8 pages of 16 slots
+SLOTS = 128
+TABLE_SIZE = SLOTS * 4
+
+OS_MODES = {0: "win", 1: "mac", 2: "ios", 3: "android"}
+
+# The firmware needs a moment before a reply can be read, and longer after it saves to flash.
+REPLY_DELAY = 0.1
+WRITE_DELAY = 0.05
+SAVE_DELAY = 0.5
+PROFILE_DELAY = 0.5
+RESET_TIMEOUT = 15.0
+
+Entry = tuple[int, int, int, int]
+EMPTY: Entry = (0, 0, 0, 0)
+
+
+class KeymapError(Exception):
+    pass
+
+
+# --- tables, models and action names -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Table:
+    name: str
+    kind: str  # "keymatrix" or "fn"
+    index: int  # keymatrix layer, or which OS an Fn table is for (0 Windows, 1 Mac)
+
+    @property
+    def empty_name(self) -> str:
+        return "disabled" if self.kind == "keymatrix" else "none"
+
+
+TABLES = {
+    table.name: table
+    for table in (
+        Table("base", "keymatrix", 0),
+        Table("fn-win", "fn", 0),
+        Table("fn-mac", "fn", 1),
+        # Extra outputs used only by the magnetic switches' multi-action key mode. Not
+        # configurable here, but kept in backups so a restore puts everything back.
+        Table("layer-1", "keymatrix", 1),
+        Table("layer-2", "keymatrix", 2),
+        Table("layer-3", "keymatrix", 3),
+    )
+}
+CONFIG_TABLES = ("base", "fn-win", "fn-mac")
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    product_ids: frozenset[int]
+    keys: dict[str, int]  # key name -> slot in every table
+
+
+def slot_layout(columns: str) -> dict[str, int]:
+    """Key name -> slot, from a layout written one wiring column per line, six slots each.
+
+    A "-" marks a slot with no key behind it.
+    """
+    names = [name for line in columns.strip().splitlines() for name in line.split()]
+    return {name: slot for slot, name in enumerate(names) if name != "-"}
+
+
+# Which key sits in which slot, read from the factory base table. The keyboard numbers its
+# slots by wiring column (six per column), which is why this doesn't look like the keyboard.
+X82HE_KEYS = slot_layout("""
+    esc     grave      tab           caps-lock  left-shift   left-ctrl
+    f1      1          q             a          -            left-gui
+    f2      2          w             s          z            left-alt
+    f3      3          e             d          x            -
+    f4      4          r             f          c            -
+    f5      5          t             g          v            -
+    f6      6          y             h          b            space
+    f7      7          u             j          n            -
+    f8      8          i             k          m            -
+    f9      9          o             l          comma        right-alt
+    f10     0          p             semicolon  dot          fn
+    f11     minus      left-bracket  quote      slash        right-ctrl
+    f12     equal      right-bracket -          right-shift  left
+    delete  backspace  backslash     enter      up           down
+    insert  home       page-up       page-down  end          right
+    knob-ccw knob-cw   knob-press
+""")
+
+# Keyed by the model number the keyboard reports (`info`), since the USB product ID is shared
+# by many models with different layouts.
+MODELS = {3086: Model("Attack Shark X82HE", frozenset({0x5029, 0x5030}), X82HE_KEYS)}
+PRODUCT_IDS = frozenset().union(*(model.product_ids for model in MODELS.values()))
+
+# USB HID keyboard key codes. They are numbered consecutively in this order from 0x04.
+_KEYS_FROM_0X04 = """
+    a b c d e f g h i j k l m n o p q r s t u v w x y z  1 2 3 4 5 6 7 8 9 0
+    enter esc backspace tab space minus equal left-bracket right-bracket backslash non-us-hash
+    semicolon quote grave comma dot slash caps-lock  f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12
+    print-screen scroll-lock pause insert home page-up delete end page-down right left down up
+    num-lock kp-slash kp-asterisk kp-minus kp-plus kp-enter kp-1 kp-2 kp-3 kp-4 kp-5 kp-6 kp-7
+    kp-8 kp-9 kp-0 kp-dot non-us-backslash menu
+"""
+_MODIFIERS_FROM_0XE0 = (
+    "left-ctrl left-shift left-alt left-gui right-ctrl right-shift right-alt right-gui"
+)
+KEY_CODES = {
+    **{name: 0x04 + i for i, name in enumerate(_KEYS_FROM_0X04.split())},
+    **{f"f{13 + i}": 0x68 + i for i in range(12)},
+    **{name: 0xE0 + i for i, name in enumerate(_MODIFIERS_FROM_0XE0.split())},
+}
+KEY_NAMES = {code: name for name, code in KEY_CODES.items()}
+KEY_ALIASES = {
+    "ctrl": "left-ctrl",
+    "control": "left-ctrl",
+    "shift": "left-shift",
+    "alt": "left-alt",
+    "option": "left-alt",
+    "opt": "left-alt",
+    "gui": "left-gui",
+    "cmd": "left-gui",
+    "command": "left-gui",
+    "super": "left-gui",
+    "win": "left-gui",
+    "meta": "left-gui",
+}
+
+# Media keys ("consumer control" codes). On Linux, launch-a and launch-b arrive as KEY_SCALE
+# and KEY_ALL_APPLICATIONS, which desktops show as Launch (A) and Launch (B).
+CONSUMER_CODES = {
+    "screen-brightness-up": 0x06F,
+    "screen-brightness-down": 0x070,
+    "next-track": 0x0B5,
+    "prev-track": 0x0B6,
+    "media-stop": 0x0B7,
+    "play-pause": 0x0CD,
+    "mute": 0x0E2,
+    "volume-up": 0x0E9,
+    "volume-down": 0x0EA,
+    "media-select": 0x183,
+    "mail": 0x18A,
+    "calculator": 0x192,
+    "file-browser": 0x194,
+    "www-search": 0x221,
+    "www-home": 0x223,
+    "www-back": 0x224,
+    "www-forward": 0x225,
+    "www-stop": 0x226,
+    "www-refresh": 0x227,
+    "www-favorites": 0x22A,
+    "launch-a": 0x29F,
+    "launch-b": 0x2A2,
+}
+CONSUMER_NAMES = {code: name for name, code in CONSUMER_CODES.items()}
+
+# Functions the keyboard performs itself, with the byte values its web configurator uses.
+FUNCTIONS: dict[str, Entry] = {
+    "system-power": (2, 129, 0, 0),
+    "system-sleep": (2, 130, 0, 0),
+    "system-wake": (2, 131, 0, 0),
+    "fn": (10, 1, 0, 0),
+    "factory-reset": (10, 2, 0, 0),
+    "win-lock": (10, 3, 0, 0),
+    "os-win": (10, 5, 0, 0),
+    "os-mac": (10, 5, 1, 0),
+    "os-cycle": (10, 5, 3, 0),
+    "wasd-swap": (10, 10, 0, 0),
+    "power-save": (10, 12, 0, 0),
+    "fn-lock": (10, 13, 0, 0),
+    "backlight-toggle": (13, 0, 0, 0),
+    "backlight-effect-cycle": (13, 1, 0, 0),
+    "backlight-effect-next": (13, 1, 1, 0),
+    "backlight-effect-prev": (13, 1, 2, 0),
+    "backlight-cycle": (13, 2, 0, 0),
+    "backlight-up": (13, 2, 1, 0),
+    "backlight-down": (13, 2, 2, 0),
+    "backlight-speed-cycle": (13, 3, 0, 0),
+    "backlight-speed-up": (13, 3, 1, 0),
+    "backlight-speed-down": (13, 3, 2, 0),
+    "backlight-color-cycle": (13, 5, 1, 0),
+    "backlight-user-picture": (13, 6, 128, 0),
+    "sidelight-effect-cycle": (13, 8, 0, 0),
+    "sidelight-color-cycle": (13, 8, 3, 0),
+}
+FUNCTION_NAMES = {entry: name for name, entry in FUNCTIONS.items()}
+
+
+def to_entries(data: bytes) -> list[Entry]:
+    return [(data[i], data[i + 1], data[i + 2], data[i + 3]) for i in range(0, len(data), 4)]
+
+
+def key_code(name: str) -> int:
+    name = KEY_ALIASES.get(name, name)
+    if name not in KEY_CODES:
+        raise KeymapError(f"unknown key or action '{name}'")
+    return KEY_CODES[name]
+
+
+def encode(action: str, table: Table) -> Entry:
+    """Turn an action name from the config into the four bytes the keyboard stores."""
+    text = action.strip().lower()
+    if text in ("none", "disabled"):
+        if text != table.empty_name:
+            meaning = "silence a key" if table.kind == "keymatrix" else "fall through to base"
+            raise KeymapError(f"use '{table.empty_name}' in {table.name} to {meaning}")
+        return EMPTY
+    if text.startswith("raw:"):
+        try:
+            values = tuple(int(part, 0) for part in text[4:].split(","))
+        except ValueError:
+            values = ()
+        if len(values) != 4 or not all(0 <= value <= 255 for value in values):
+            raise KeymapError(f"'{action}' must be raw: followed by four bytes, e.g. raw:3,0,162,2")
+        return (values[0], values[1], values[2], values[3])
+    if text.startswith("consumer:"):
+        try:
+            code = int(text[9:], 0)
+        except ValueError:
+            code = -1
+        if not 0 <= code <= 0xFFFF:
+            raise KeymapError(f"'{action}' must be consumer: followed by a code, e.g. 0x2a2")
+        return (3, 0, code & 0xFF, code >> 8)
+    if text in CONSUMER_CODES:
+        code = CONSUMER_CODES[text]
+        return (3, 0, code & 0xFF, code >> 8)
+    if text in FUNCTIONS:
+        return FUNCTIONS[text]
+    keys = [key_code(part.strip()) for part in text.split("+")]
+    if len(keys) > 2:
+        raise KeymapError(f"'{action}': the keyboard can only combine two keys")
+    return (0, 0, keys[0], keys[1] if len(keys) == 2 else 0)
+
+
+def decode(entry: Entry, table: Table) -> str:
+    """Name the action stored in a slot; `encode` turns the name back into the same bytes."""
+    if entry == EMPTY:
+        return table.empty_name
+    kind, extra, low, high = entry
+    if kind == 0 and extra == 0 and low in KEY_NAMES:
+        if high == 0:
+            return KEY_NAMES[low]
+        if high in KEY_NAMES:
+            return f"{KEY_NAMES[low]}+{KEY_NAMES[high]}"
+    if kind == 3 and extra == 0:
+        code = low | high << 8
+        return CONSUMER_NAMES.get(code, f"consumer:{code:#05x}")
+    if entry in FUNCTION_NAMES:
+        return FUNCTION_NAMES[entry]
+    return "raw:" + ",".join(map(str, entry))
+
+
+# --- talking to the keyboard ---------------------------------------------------------------
+
+
+class Connection(Protocol):
+    def set_feature(self, report: bytes) -> None: ...
+    def get_feature(self) -> bytes: ...
+    def close(self) -> None: ...
+
+
+@dataclass
+class Found:
+    name: str  # e.g. /dev/hidraw8, for messages
+    open: Callable[[], Connection]
+
+
+class Backend(Protocol):
+    def find_all(self) -> list[Found]: ...
+
+
+def frame(command: int, args: Iterable[int] = (), payload: Iterable[int] = ()) -> bytes:
+    """Build a request: [command, up to 6 argument bytes, checksum, payload, zero padding].
+
+    The checksum makes the first 8 bytes add up to 0xFF; the keyboard ignores requests where
+    they don't.
+    """
+    args, payload = bytes(args), bytes(payload)
+    if len(args) > 6 or len(payload) > REPORT_SIZE - 8:
+        raise ValueError("request too long")
+    report = bytearray(REPORT_SIZE)
+    report[0] = command
+    report[1 : 1 + len(args)] = args
+    report[7] = 0xFF - (sum(report[:7]) & 0xFF)
+    report[8 : 8 + len(payload)] = payload
+    return bytes(report)
+
+
+def check_location(table: Table, profile: int, slot: int = 0) -> None:
+    # The firmware uses these numbers to compute memory and flash addresses without checking
+    # them, so an out-of-range value would overwrite unrelated data on the keyboard.
+    if profile not in PROFILES:
+        raise KeymapError(f"profile {profile} is out of range (0-3)")
+    if not 0 <= slot < SLOTS:
+        raise KeymapError(f"slot {slot} is out of range (0-{SLOTS - 1})")
+    if table.index not in (range(4) if table.kind == "keymatrix" else range(2)):
+        raise KeymapError(f"table {table.name} is out of range")
+
+
+@dataclass(frozen=True)
+class Info:
+    dev_id: int
+    firmware: str
+
+
+class Board:
+    def __init__(self, connection: Connection, sleep: Callable[[float], None] = time.sleep):
+        self._connection = connection
+        self._sleep = sleep
+        self._closed = False
+
+    def close(self) -> None:
+        # A factory reset closes the board early; the normal cleanup must not close it again.
+        if not self._closed:
+            self._closed = True
+            self._connection.close()
+
+    def _send(self, report: bytes, delay: float) -> None:
+        self._connection.set_feature(report)
+        self._sleep(delay)
+
+    def _query(self, report: bytes) -> bytes:
+        self._send(report, REPLY_DELAY)
+        return self._connection.get_feature()
+
+    def _query_echoed(self, command: int) -> bytes:
+        # These replies start with the command number, which tells a fresh reply from a
+        # leftover one.
+        for _ in range(3):
+            reply = self._query(frame(command))
+            if reply[:1] == bytes([command]):
+                return reply
+        raise KeymapError(f"no reply to command 0x{command:02x}")
+
+    def info(self) -> Info:
+        reply = self._query_echoed(CMD_GET_INFO)
+        return Info(reply[1] | reply[2] << 8, f"v{reply[8]}{reply[7]:02d}")
+
+    def active_profile(self) -> int:
+        profile = self._query_echoed(CMD_GET_PROFILE)[1]
+        if profile not in PROFILES:
+            raise KeymapError(f"the keyboard reports an impossible active profile ({profile})")
+        return profile
+
+    def os_mode(self) -> str:
+        mode = self._query_echoed(CMD_GET_KBOPTION)[1]
+        return OS_MODES.get(mode, f"unknown ({mode})")
+
+    def read_table(self, table: Table, profile: int) -> list[Entry]:
+        check_location(table, profile)
+        data = b""
+        for page in range(PAGES):
+            if table.kind == "keymatrix":
+                args = [profile, 0xFF, page, table.index]
+                data += self._query(frame(CMD_GET_KEYMATRIX, args))
+            else:
+                data += self._query(frame(CMD_GET_FN, [table.index, profile, 0xFF, page]))
+        if len(data) != TABLE_SIZE:
+            raise KeymapError(f"short read of {table.name} (got {len(data)} bytes)")
+        return to_entries(data)
+
+    def read_table_stable(self, table: Table, profile: int) -> list[Entry]:
+        # Pages carry no header, so a reply meant for another program looks valid. Reading
+        # twice and comparing catches that.
+        first = self.read_table(table, profile)
+        if self.read_table(table, profile) != first:
+            raise KeymapError(
+                f"profile {profile} {table.name} changed between two reads; "
+                "is qmk.top or another configurator open?"
+            )
+        return first
+
+    def write_slot(self, table: Table, profile: int, slot: int, value: Entry, save: bool) -> None:
+        check_location(table, profile, slot)
+        if len(value) != 4 or not all(0 <= byte <= 255 for byte in value):
+            raise KeymapError(f"{value} is not four bytes")
+        if table.kind == "keymatrix":
+            # `save` makes the keyboard write its keymaps to flash; one save at the end of a
+            # batch keeps every earlier write too.
+            args = [profile, slot, 0, 0, int(save), table.index]
+            self._send(frame(CMD_SET_KEYMATRIX, args, value), SAVE_DELAY if save else WRITE_DELAY)
+        else:
+            # Fn table writes are saved right away.
+            self._send(frame(CMD_SET_FN, [table.index, profile, slot], value), SAVE_DELAY)
+
+    def set_profile(self, profile: int) -> None:
+        if profile not in PROFILES:
+            raise KeymapError(f"profile {profile} is out of range (0-3)")
+        self._send(frame(CMD_SET_PROFILE, [profile]), PROFILE_DELAY)
+        if self.active_profile() != profile:
+            raise KeymapError(f"the keyboard did not switch to profile {profile}")
+
+    def factory_reset(self) -> None:
+        self._send(frame(CMD_FACTORY_RESET), 0)
+
+
+@dataclass
+class Connected:
+    found: Found
+    board: Board
+    info: Info
+    model: Model | None
+
+
+def connect_all(
+    backend: Backend, stack: contextlib.ExitStack, sleep: Callable[[float], None]
+) -> list[Connected]:
+    result = []
+    for found in backend.find_all():
+        board = Board(found.open(), sleep)
+        stack.callback(board.close)
+        try:
+            info = board.info()
+        except KeymapError:
+            # Other RongYuan devices can share the product ID but speak another protocol.
+            print(f"keyboard-keymap: {found.name} does not answer, skipped", file=sys.stderr)
+            continue
+        result.append(Connected(found, board, info, MODELS.get(info.dev_id)))
+    return result
+
+
+def pick_one(connected: list[Connected], dev_id: int | None) -> Connected:
+    supported = [c for c in connected if c.model and dev_id in (None, c.info.dev_id)]
+    if not supported:
+        wanted = f" with dev_id {dev_id}" if dev_id is not None else ""
+        raise KeymapError(f"no supported keyboard found{wanted}")
+    if len(supported) > 1:
+        raise KeymapError("several keyboards are connected; choose one with --dev-id")
+    return supported[0]
+
+
+def describe(c: Connected) -> str:
+    model = c.model.name if c.model else "unsupported RongYuan keyboard"
+    return f"{model} (dev_id {c.info.dev_id}, {c.found.name})"
+
+
+def key_name(model: Model, slot: int) -> str:
+    for name, key_slot in model.keys.items():
+        if key_slot == slot:
+            return name
+    return f"#{slot}"
+
+
+# --- config --------------------------------------------------------------------------------
+
+
+@dataclass
+class ProfileConfig:
+    id: int
+    layers: dict[str, dict[str, Entry]]  # table name -> key name -> value
+
+
+@dataclass
+class KeyboardConfig:
+    dev_id: int
+    model: Model
+    selected_profile: int | None
+    profiles: list[ProfileConfig]
+
+
+def _check_fields(value: Any, allowed: set[str], where: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise KeymapError(f"{where} must be a table")
+    if unknown := sorted(set(value) - allowed):
+        raise KeymapError(f"{where}: unknown setting {', '.join(unknown)}")
+    return value
+
+
+def _profile_number(value: Any, where: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value not in PROFILES:
+        raise KeymapError(f"{where} must be a profile number from 0 to 3")
+    return value
+
+
+def parse_config(data: dict[str, Any]) -> list[KeyboardConfig]:
+    _check_fields(data, {"keyboards"}, "config")
+    keyboards = data.get("keyboards", [])
+    if not isinstance(keyboards, list):
+        raise KeymapError("keyboards must be an array of tables ([[keyboards]])")
+    result: list[KeyboardConfig] = []
+    for i, raw in enumerate(keyboards):
+        where = f"keyboards[{i}]"
+        kb = _check_fields(raw, {"dev_id", "selected_profile", "profiles"}, where)
+        dev_id = kb.get("dev_id")
+        model = MODELS.get(dev_id) if isinstance(dev_id, int) else None
+        if model is None or not isinstance(dev_id, int):
+            known = ", ".join(f"{k} ({m.name})" for k, m in MODELS.items())
+            raise KeymapError(f"{where}.dev_id: {dev_id!r} is not a supported model ({known})")
+        if any(other.dev_id == dev_id for other in result):
+            raise KeymapError(f"{where}: dev_id {dev_id} is configured twice")
+        selected = kb.get("selected_profile")
+        if selected is not None:
+            selected = _profile_number(selected, f"{where}.selected_profile")
+        raw_profiles = kb.get("profiles", [])
+        if not isinstance(raw_profiles, list):
+            raise KeymapError(f"{where}.profiles must be an array of tables")
+        profiles: list[ProfileConfig] = []
+        for j, raw_profile in enumerate(raw_profiles):
+            pwhere = f"{where}.profiles[{j}]"
+            profile = _check_fields(raw_profile, {"id", "layers"}, pwhere)
+            profile_id = _profile_number(profile.get("id"), f"{pwhere}.id")
+            if any(other.id == profile_id for other in profiles):
+                raise KeymapError(f"{pwhere}: profile {profile_id} is configured twice")
+            layers: dict[str, dict[str, Entry]] = {}
+            raw_layers = _check_fields(profile.get("layers", {}), set(CONFIG_TABLES), pwhere)
+            for table_name, raw_keys in raw_layers.items():
+                lwhere = f"{pwhere}.layers.{table_name}"
+                if not isinstance(raw_keys, dict):
+                    raise KeymapError(f"{lwhere} must be a table of key = action")
+                entries: dict[str, Entry] = {}
+                for key, action in raw_keys.items():
+                    if key not in model.keys:
+                        raise KeymapError(f"{lwhere}: the {model.name} has no key named '{key}'")
+                    if not isinstance(action, str):
+                        raise KeymapError(f"{lwhere}.{key} must be a string")
+                    try:
+                        entries[key] = encode(action, TABLES[table_name])
+                    except KeymapError as error:
+                        raise KeymapError(f"{lwhere}.{key}: {error}") from None
+                layers[table_name] = entries
+            profiles.append(ProfileConfig(profile_id, layers))
+        result.append(KeyboardConfig(dev_id, model, selected, profiles))
+    return result
+
+
+def load_config(path: Path) -> list[KeyboardConfig]:
+    try:
+        return parse_config(tomllib.loads(path.read_text()))
+    except FileNotFoundError:
+        raise KeymapError(f"config not found: {path}") from None
+    except tomllib.TOMLDecodeError as error:
+        raise KeymapError(f"{path}: {error}") from None
+
+
+def default_config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "keyboard-keymap" / "config.toml"
+
+
+# --- planning, writing and verifying -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Change:
+    profile: int
+    table: Table
+    key: str
+    slot: int
+    old: Entry
+    new: Entry
+
+
+@dataclass
+class Plan:
+    connected: Connected
+    # Every table read while planning, as it was: (profile, table name) -> slots.
+    snapshot: dict[tuple[int, str], list[Entry]]
+    changes: list[Change]
+    profile_now: int
+    profile_wanted: int | None
+
+    @property
+    def switches_profile(self) -> bool:
+        return self.profile_wanted is not None and self.profile_wanted != self.profile_now
+
+    @property
+    def empty(self) -> bool:
+        return not self.changes and not self.switches_profile
+
+
+def plan_config(c: Connected, kb: KeyboardConfig) -> Plan:
+    snapshot: dict[tuple[int, str], list[Entry]] = {}
+    changes = []
+    for profile in kb.profiles:
+        for table_name, keys in profile.layers.items():
+            table = TABLES[table_name]
+            current = c.board.read_table_stable(table, profile.id)
+            snapshot[(profile.id, table_name)] = current
+            for key, value in keys.items():
+                slot = kb.model.keys[key]
+                if current[slot] != value:
+                    changes.append(Change(profile.id, table, key, slot, current[slot], value))
+    return Plan(c, snapshot, changes, c.board.active_profile(), kb.selected_profile)
+
+
+def plan_restore(c: Connected, backup: "Backup") -> Plan:
+    assert c.model is not None
+    snapshot: dict[tuple[int, str], list[Entry]] = {}
+    changes = []
+    for (profile, table_name), saved in backup.tables.items():
+        table = TABLES[table_name]
+        current = c.board.read_table_stable(table, profile)
+        snapshot[(profile, table_name)] = current
+        for slot, (old, new) in enumerate(zip(current, saved)):
+            if old != new:
+                changes.append(Change(profile, table, key_name(c.model, slot), slot, old, new))
+    return Plan(c, snapshot, changes, c.board.active_profile(), backup.active_profile)
+
+
+def print_plan(plan: Plan) -> None:
+    print(f"{describe(plan.connected)}:")
+    if plan.empty:
+        print("  up to date")
+    rows = [
+        (
+            f"profile {ch.profile}",
+            ch.table.name,
+            ch.key,
+            decode(ch.old, ch.table),
+            decode(ch.new, ch.table),
+        )
+        for ch in plan.changes
+    ]
+    widths = [max((len(row[i]) for row in rows), default=0) for i in range(4)]
+    for row in rows:
+        cells = "  ".join(cell.ljust(width) for cell, width in zip(row, widths))
+        print(f"  {cells}  ->  {row[4]}")
+    if plan.switches_profile:
+        print(f"  switch the active profile from {plan.profile_now} to {plan.profile_wanted}")
+
+
+def execute(plan: Plan) -> None:
+    board = plan.connected.board
+    groups: dict[tuple[int, str], list[Change]] = {}
+    for change in plan.changes:
+        groups.setdefault((change.profile, change.table.name), []).append(change)
+
+    for (profile, table_name), changes in groups.items():
+        table = TABLES[table_name]
+        # The confirmation prompt can take a while; refuse if the keyboard changed meanwhile.
+        if board.read_table(table, profile) != plan.snapshot[(profile, table_name)]:
+            raise KeymapError(f"profile {profile} {table_name} changed since the plan; run again")
+        for i, change in enumerate(changes):
+            board.write_slot(table, profile, change.slot, change.new, save=i == len(changes) - 1)
+
+    for (profile, table_name), changes in groups.items():
+        expected = list(plan.snapshot[(profile, table_name)])
+        for change in changes:
+            expected[change.slot] = change.new
+        actual = board.read_table(TABLES[table_name], profile)
+        if wrong := [slot for slot in range(SLOTS) if actual[slot] != expected[slot]]:
+            raise KeymapError(
+                f"verification failed for profile {profile} {table_name}, slots {wrong}"
+            )
+
+    if plan.switches_profile:
+        assert plan.profile_wanted is not None
+        board.set_profile(plan.profile_wanted)
+
+
+def confirm(question: str, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        raise KeymapError("not asking for confirmation without a terminal; pass --yes")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+# --- backups -------------------------------------------------------------------------------
+
+
+@dataclass
+class Backup:
+    dev_id: int
+    active_profile: int
+    tables: dict[tuple[int, str], list[Entry]]
+
+
+def backup_root() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    return Path(base) / "keyboard-keymap" / "backups"
+
+
+def save_backup(
+    c: Connected,
+    active_profile: int,
+    tables: dict[tuple[int, str], list[Entry]],
+    reason: str,
+    directory: Path | None = None,
+) -> Path:
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    directory = directory or backup_root() / f"{stamp}-{c.info.dev_id}-{reason}"
+    directory.mkdir(parents=True)
+    listing = []
+    for (profile, table_name), entries in sorted(tables.items()):
+        file = f"p{profile}-{table_name}.bin"
+        (directory / file).write_bytes(bytes(b for entry in entries for b in entry))
+        listing.append({"profile": profile, "table": table_name, "file": file})
+    meta = {
+        "format": 1,
+        "dev_id": c.info.dev_id,
+        "model": c.model.name if c.model else None,
+        "firmware": c.info.firmware,
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "active_profile": active_profile,
+        "tables": listing,
+    }
+    (directory / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    return directory
+
+
+def load_backup(directory: Path) -> Backup:
+    try:
+        meta = json.loads((directory / "meta.json").read_text())
+        tables: dict[tuple[int, str], list[Entry]] = {}
+        for item in meta["tables"]:
+            profile, table_name = item["profile"], item["table"]
+            if table_name not in TABLES or profile not in PROFILES:
+                raise KeymapError(f"{directory}: unknown table {item}")
+            data = (directory / item["file"]).read_bytes()
+            if len(data) != TABLE_SIZE:
+                raise KeymapError(f"{directory}/{item['file']}: expected {TABLE_SIZE} bytes")
+            tables[(profile, table_name)] = to_entries(data)
+        active = meta["active_profile"]
+        if active not in PROFILES:
+            raise KeymapError(f"{directory}: impossible active profile {active}")
+        return Backup(meta["dev_id"], active, tables)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise KeymapError(f"{directory} is not a readable backup: {error}") from None
+
+
+def read_everything(c: Connected) -> dict[tuple[int, str], list[Entry]]:
+    tables = {}
+    for profile in PROFILES:
+        for table_name, table in TABLES.items():
+            print(f"reading profile {profile} {table_name}...", file=sys.stderr)
+            tables[(profile, table_name)] = c.board.read_table_stable(table, profile)
+    return tables
+
+
+# --- Linux: /dev/hidraw* -------------------------------------------------------------------
+
+
+def top_level_usage(descriptor: bytes) -> tuple[int, int] | None:
+    """Return (usage page, usage) of the first collection in a HID report descriptor.
+
+    A report descriptor is a list of items; each starts with a prefix byte whose low two bits
+    give the data size (0, 1, 2 or 4 bytes), the next two the item type and the top four bits
+    the tag. The interface's purpose is the usage page and usage declared before its first
+    collection.
+    """
+    usage_page: int | None = None
+    usage: int | None = None
+    i = 0
+    while i < len(descriptor):
+        prefix = descriptor[i]
+        if prefix == 0xFE:  # long item: [0xFE, data size, tag, data...]
+            if i + 1 >= len(descriptor):
+                break
+            i += 3 + descriptor[i + 1]
+            continue
+        size = (0, 1, 2, 4)[prefix & 0x03]
+        data = int.from_bytes(descriptor[i + 1 : i + 1 + size], "little")
+        item_type = (prefix >> 2) & 0x03  # 0 main, 1 global, 2 local
+        tag = prefix >> 4
+        if item_type == 1 and tag == 0x0:
+            usage_page = data
+        elif item_type == 2 and tag == 0x0:
+            if size == 4:  # a 4-byte usage carries its own usage page in the upper half
+                usage_page, usage = data >> 16, data & 0xFFFF
+            else:
+                usage = data
+        elif item_type == 0 and tag == 0xA:  # collection
+            if usage_page is None or usage is None:
+                return None
+            return usage_page, usage
+        i += 1 + size
+    return None
+
+
+def is_target_device(uevent: str) -> bool:
+    """Match the HID_ID line of a sysfs uevent file, e.g. HID_ID=0003:00003151:00005029."""
+    for line in uevent.splitlines():
+        if line.startswith("HID_ID="):
+            try:
+                bus, vendor, product = (int(part, 16) for part in line[7:].split(":"))
+            except ValueError:
+                return False
+            return bus == 0x03 and vendor == VENDOR_ID and product in PRODUCT_IDS
+    return False
+
+
+def _hidraw_request(number: int) -> int:
+    # The HIDIOCSFEATURE / HIDIOCGFEATURE ioctl numbers from <linux/hidraw.h>, for a buffer of
+    # one report-number byte plus the report.
+    read_write = 3
+    return (read_write << 30) | ((REPORT_SIZE + 1) << 16) | (ord("H") << 8) | number
+
+
+HIDIOCSFEATURE = _hidraw_request(0x06)
+HIDIOCGFEATURE = _hidraw_request(0x07)
+
+
+class LinuxConnection:
+    def __init__(self, path: Path) -> None:
+        self._fd = os.open(path, os.O_RDWR)
+
+    def set_feature(self, report: bytes) -> None:
+        # The leading zero tells the kernel this report has no report number.
+        fcntl.ioctl(self._fd, HIDIOCSFEATURE, bytearray(b"\x00" + report))
+
+    def get_feature(self) -> bytes:
+        buffer = bytearray(REPORT_SIZE + 1)
+        fcntl.ioctl(self._fd, HIDIOCGFEATURE, buffer)
+        return bytes(buffer[1:])
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class LinuxBackend:
+    def __init__(self, sysfs: Path = Path("/sys/class/hidraw"), dev: Path = Path("/dev")) -> None:
+        self._sysfs = sysfs
+        self._dev = dev
+
+    def find_all(self) -> list[Found]:
+        found = []
+        for node in sorted(self._sysfs.glob("hidraw*")):
+            device_dir = node / "device"
+            try:
+                uevent = (device_dir / "uevent").read_text()
+                descriptor = (device_dir / "report_descriptor").read_bytes()
+            except OSError:
+                continue
+            if not is_target_device(uevent):
+                continue
+            if top_level_usage(descriptor) != (SETTINGS_USAGE_PAGE, SETTINGS_USAGE):
+                continue
+            path = self._dev / node.name
+            found.append(Found(str(path), partial(LinuxConnection, path)))
+        return found
+
+
+# --- macOS: IOKit through ctypes -----------------------------------------------------------
+
+IO_RETURN_NAMES = {
+    -536870174: "not permitted",
+    -536870203: "another app has exclusive access to the keyboard",
+}
+FEATURE_REPORT = 2  # kIOHIDReportTypeFeature
+
+
+def io_error(action: str, result: int) -> KeymapError:
+    reason = IO_RETURN_NAMES.get(result, f"IOReturn 0x{result & 0xFFFFFFFF:08x}")
+    return KeymapError(f"{action} failed: {reason}")
+
+
+class MacBackend:
+    def __init__(self) -> None:
+        self.iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf, iokit = self.cf, self.iokit
+
+        cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+        cf.CFStringCreateWithCString.restype = c_void_p
+        cf.CFNumberGetValue.argtypes = [c_void_p, c_int, c_void_p]
+        cf.CFNumberGetValue.restype = c_bool
+        cf.CFSetGetCount.argtypes = [c_void_p]
+        cf.CFSetGetCount.restype = c_long
+        cf.CFSetGetValues.argtypes = [c_void_p, POINTER(c_void_p)]
+
+        iokit.IOHIDManagerCreate.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDManagerCreate.restype = c_void_p
+        iokit.IOHIDManagerSetDeviceMatching.argtypes = [c_void_p, c_void_p]
+        iokit.IOHIDManagerCopyDevices.argtypes = [c_void_p]
+        iokit.IOHIDManagerCopyDevices.restype = c_void_p
+        iokit.IOHIDDeviceGetProperty.argtypes = [c_void_p, c_void_p]
+        iokit.IOHIDDeviceGetProperty.restype = c_void_p
+        iokit.IOHIDDeviceGetService.argtypes = [c_void_p]
+        iokit.IOHIDDeviceGetService.restype = c_uint32
+        iokit.IORegistryEntryGetRegistryEntryID.argtypes = [c_uint32, POINTER(c_uint64)]
+        iokit.IORegistryEntryGetRegistryEntryID.restype = c_int32
+        iokit.IOHIDDeviceOpen.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDDeviceOpen.restype = c_int32
+        iokit.IOHIDDeviceClose.argtypes = [c_void_p, c_uint32]
+        iokit.IOHIDDeviceClose.restype = c_int32
+        iokit.IOHIDDeviceSetReport.argtypes = [c_void_p, c_int, c_long, POINTER(c_uint8), c_long]
+        iokit.IOHIDDeviceSetReport.restype = c_int32
+        iokit.IOHIDDeviceGetReport.argtypes = [
+            c_void_p,
+            c_int,
+            c_long,
+            POINTER(c_uint8),
+            POINTER(c_long),
+        ]
+        iokit.IOHIDDeviceGetReport.restype = c_int32
+
+        utf8 = 0x08000100
+        self._keys = {
+            key: cf.CFStringCreateWithCString(None, key.encode(), utf8)
+            for key in ("VendorID", "ProductID", "PrimaryUsagePage", "PrimaryUsage")
+        }
+
+    def _int_property(self, device: int, key: str) -> int | None:
+        ref = self.iokit.IOHIDDeviceGetProperty(device, self._keys[key])
+        if not ref:
+            return None
+        value = ctypes.c_int32()
+        sint32 = 3
+        if not self.cf.CFNumberGetValue(ref, sint32, ctypes.byref(value)):
+            return None
+        return value.value
+
+    def find_all(self) -> list[Found]:
+        # Opening a device is what macOS guards, not listing; matching everything is fine here.
+        manager = self.iokit.IOHIDManagerCreate(None, 0)
+        self.iokit.IOHIDManagerSetDeviceMatching(manager, None)
+        device_set = self.iokit.IOHIDManagerCopyDevices(manager)
+        if not device_set:
+            return []
+        count = self.cf.CFSetGetCount(device_set)
+        devices = (ctypes.c_void_p * count)()
+        self.cf.CFSetGetValues(device_set, devices)
+        found = []
+        for device in devices:
+            props = [self._int_property(device, key) for key in self._keys]
+            if props[0] != VENDOR_ID or props[1] not in PRODUCT_IDS:
+                continue
+            if (props[2], props[3]) != (SETTINGS_USAGE_PAGE, SETTINGS_USAGE):
+                continue
+            entry_id = ctypes.c_uint64()
+            service = self.iokit.IOHIDDeviceGetService(device)
+            self.iokit.IORegistryEntryGetRegistryEntryID(service, ctypes.byref(entry_id))
+            name = f"IOHIDDevice {entry_id.value:#x}"
+            found.append(Found(name, partial(MacConnection, self, device)))
+        return found
+
+
+class MacConnection:
+    def __init__(self, backend: MacBackend, device: int) -> None:
+        self._iokit = backend.iokit
+        self._device = device
+        # Shared (non-exclusive) open, so the keyboard keeps typing while we talk to it.
+        result = self._iokit.IOHIDDeviceOpen(device, 0)
+        if result != 0:
+            raise io_error("opening the keyboard", result)
+
+    def set_feature(self, report: bytes) -> None:
+        buffer = (ctypes.c_uint8 * len(report)).from_buffer_copy(report)
+        result = self._iokit.IOHIDDeviceSetReport(
+            self._device, FEATURE_REPORT, 0, buffer, len(report)
+        )
+        if result != 0:
+            raise io_error("sending to the keyboard", result)
+
+    def get_feature(self) -> bytes:
+        buffer = (ctypes.c_uint8 * REPORT_SIZE)()
+        length = c_long(REPORT_SIZE)
+        result = self._iokit.IOHIDDeviceGetReport(
+            self._device, FEATURE_REPORT, 0, buffer, ctypes.byref(length)
+        )
+        if result != 0:
+            raise io_error("reading from the keyboard", result)
+        return bytes(buffer[: length.value])
+
+    def close(self) -> None:
+        self._iokit.IOHIDDeviceClose(self._device, 0)
+
+
+def make_backend() -> Backend:
+    if sys.platform == "darwin":
+        return MacBackend()
+    if sys.platform.startswith("linux"):
+        return LinuxBackend()
+    raise KeymapError(f"unsupported platform: {sys.platform}")
+
+
+# --- commands ------------------------------------------------------------------------------
+
+
+def cmd_info(connected: list[Connected]) -> None:
+    if not connected:
+        print("no RongYuan keyboard found")
+    for c in connected:
+        line = f"{describe(c)}: firmware {c.info.firmware}"
+        if c.model:
+            line += f", OS mode {c.board.os_mode()}, active profile {c.board.active_profile()}"
+        print(line)
+
+
+def cmd_show(c: Connected, profile: int | None, layers: list[str]) -> None:
+    assert c.model is not None
+    active = c.board.active_profile()
+    profile = active if profile is None else _profile_number(profile, "--profile")
+    tables = {name: c.board.read_table_stable(TABLES[name], profile) for name in layers}
+    slots = sorted(set(c.model.keys.values()))
+    # Slots that belong to no known key but hold something are shown too.
+    slots += [
+        s for s in range(SLOTS) if s not in slots and any(t[s] != EMPTY for t in tables.values())
+    ]
+    rows = [["key", *layers]]
+    for slot in slots:
+        rows.append(
+            [key_name(c.model, slot), *(decode(tables[n][slot], TABLES[n]) for n in layers)]
+        )
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    state = "active" if profile == active else f"active is {active}"
+    print(f"{describe(c)}, profile {profile} ({state}):")
+    for row in rows:
+        print("  " + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
+def cmd_apply(
+    connected: list[Connected], config: list[KeyboardConfig], write: bool, assume_yes: bool
+) -> None:
+    plans = []
+    for kb in config:
+        matches = [c for c in connected if c.info.dev_id == kb.dev_id]
+        if not matches:
+            print(f"{kb.model.name} (dev_id {kb.dev_id}): not connected, skipped")
+            continue
+        for c in matches:
+            plans.append(plan_config(c, kb))
+    for plan in plans:
+        print_plan(plan)
+    pending = [plan for plan in plans if not plan.empty]
+    if not write or not pending or not confirm("Apply these changes?", assume_yes):
+        return
+    for plan in pending:
+        backup = save_backup(plan.connected, plan.profile_now, plan.snapshot, "before-apply")
+        try:
+            execute(plan)
+        except KeymapError as error:
+            raise KeymapError(f"{error}\nundo with: keyboard-keymap restore {backup}") from None
+        print(f"{describe(plan.connected)}: done. Undo with: keyboard-keymap restore {backup}")
+
+
+def cmd_restore(connected: list[Connected], directory: Path, assume_yes: bool) -> None:
+    backup = load_backup(directory)
+    c = pick_one(connected, backup.dev_id)
+    plan = plan_restore(c, backup)
+    print_plan(plan)
+    if plan.empty or not confirm("Restore this backup?", assume_yes):
+        return
+    undo = save_backup(c, plan.profile_now, plan.snapshot, "before-restore")
+    execute(plan)
+    print(f"done. The state before the restore is in {undo}")
+
+
+def cmd_factory_reset(
+    backend: Backend, c: Connected, assume_yes: bool, sleep: Callable[[float], None]
+) -> None:
+    print(f"{describe(c)}: this resets every profile's keymaps, Fn tables and lighting.")
+    if not confirm("Back up, then factory-reset the keyboard?", assume_yes):
+        return
+    backup = save_backup(c, c.board.active_profile(), read_everything(c), "before-factory-reset")
+    c.board.factory_reset()
+    c.board.close()
+    deadline = time.monotonic() + RESET_TIMEOUT
+    while time.monotonic() < deadline:
+        sleep(1.0)
+        with contextlib.ExitStack() as stack, contextlib.suppress(KeymapError, OSError):
+            for again in connect_all(backend, stack, sleep):
+                if again.info.dev_id == c.info.dev_id:
+                    print("done; the keyboard answers again.")
+                    print("Put your config back with: keyboard-keymap apply")
+                    print(f"or the previous state with: keyboard-keymap restore {backup}")
+                    return
+    raise KeymapError(f"the keyboard did not answer after the reset; replug it. Backup: {backup}")
+
+
+def main(
+    argv: list[str] | None = None,
+    backend: Backend | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    parser = argparse.ArgumentParser(
+        prog="keyboard-keymap",
+        description="Remap keys on RongYuan-based keyboards from a config file.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("info", help="list connected keyboards")
+    show = sub.add_parser("show", help="print the keymap tables")
+    show.add_argument("--profile", type=int, help="profile to show (default: the active one)")
+    show.add_argument("--layer", action="append", choices=list(TABLES), help="repeatable")
+    for name, text in (("diff", "show what apply would change"), ("apply", "write the config")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--config", type=Path, default=default_config_path())
+        if name == "apply":
+            p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    backup = sub.add_parser("backup", help="save every keymap table of every profile")
+    backup.add_argument("--out", type=Path, help="directory to create (default: state dir)")
+    restore = sub.add_parser("restore", help="put a backup back")
+    restore.add_argument("directory", type=Path)
+    restore.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    reset = sub.add_parser("factory-reset", help="reset the keyboard to factory settings")
+    reset.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    for p in (show, backup, reset):
+        p.add_argument("--dev-id", type=int, help="which keyboard, if several are connected")
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args.config) if args.command in ("diff", "apply") else []
+        backend = backend or make_backend()
+        with contextlib.ExitStack() as stack:
+            connected = connect_all(backend, stack, sleep)
+            if args.command == "info":
+                cmd_info(connected)
+            elif args.command == "show":
+                layers = args.layer or list(CONFIG_TABLES)
+                cmd_show(pick_one(connected, args.dev_id), args.profile, layers)
+            elif args.command in ("diff", "apply"):
+                cmd_apply(connected, config, args.command == "apply", getattr(args, "yes", False))
+            elif args.command == "backup":
+                c = pick_one(connected, args.dev_id)
+                tables = read_everything(c)
+                path = save_backup(c, c.board.active_profile(), tables, "manual", args.out)
+                print(f"saved to {path}")
+            elif args.command == "restore":
+                cmd_restore(connected, args.directory, args.yes)
+            elif args.command == "factory-reset":
+                cmd_factory_reset(backend, pick_one(connected, args.dev_id), args.yes, sleep)
+        return 0
+    except PermissionError as error:
+        print(
+            f"keyboard-keymap: permission denied opening {error.filename}\n"
+            "Install the udev rule from the Ansible base-arch role "
+            "(/etc/udev/rules.d/70-attack-shark-x82he.rules), then replug the keyboard.",
+            file=sys.stderr,
+        )
+        return 1
+    except KeymapError as error:
+        print(f"keyboard-keymap: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

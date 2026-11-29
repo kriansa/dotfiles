@@ -1,0 +1,17 @@
+# Keymaps that `keyboard-keymap apply` writes to the keyboards. Only the keys listed here are
+# changed; everything else on the keyboard is left as it is. `keyboard-keymap show` lists the
+# key names and current actions of a connected keyboard.
+
+[[keyboards]]
+dev_id = 3086 # Attack Shark X82HE
+selected_profile = 0
+
+[[keyboards.profiles]]
+id = 0
+
+# In Mac mode the F-row uses this table without Fn; Fn+F-key sends the plain F-key.
+[keyboards.profiles.layers.fn-mac]
+f3 = "launch-a"
+f4 = "launch-b"
+f5 = "backlight-down"
+f6 = "backlight-up"
