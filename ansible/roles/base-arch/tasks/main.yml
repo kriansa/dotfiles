@@ -10,6 +10,7 @@
 - import_tasks: performance_tweaks.yml
 - import_tasks: configure_keychron_k3.yml
 - import_tasks: configure_corsair_m75.yml
+- import_tasks: configure_attack_shark_x82he.yml
 - import_tasks: disable_linux_fallback.yml
 - import_tasks: configure_dell_5511.yml
   when: ansible_product_name == "Dell G15 5511"

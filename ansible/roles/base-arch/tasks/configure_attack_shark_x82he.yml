@@ -1,0 +1,13 @@
+---
+- name: let the logged-in user change the attack shark x82 he settings without root
+  become: true
+  notify: reload udev hidraw rules
+  ansible.builtin.copy:
+    dest: /etc/udev/rules.d/70-attack-shark-x82he.rules
+    content: |
+      # Gives the user at the machine access to the Attack Shark X82 HE's settings channel
+      # (USB interface 2), so the qmk.top web configurator can reach it from the browser.
+      # The other interfaces carry keystroke input and stay root-only. Must sort before
+      # 73-seat-late.rules, which is where the uaccess tag is turned into a file permission.
+      SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="3151", ENV{ID_MODEL_ID}=="5029", \
+        ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
