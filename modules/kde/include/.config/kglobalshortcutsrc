@@ -101,7 +101,7 @@ Switch to Desktop 23=none,none,Switch to Desktop 23
 Switch to Desktop 24=none,none,Switch to Desktop 24
 Switch to Desktop 25=none,none,Switch to Desktop 25
 Switch to Desktop 3=Meta+F3\tMeta+Launch (A),Ctrl+F3\tMeta+F3,Switch to Desktop 3
-Switch to Desktop 4=none,Ctrl+F4\tMeta+F4,Switch to Desktop 4
+Switch to Desktop 4=Meta+F4\tMeta+Launch (B),Ctrl+F4\tMeta+F4,Switch to Desktop 4
 Switch to Desktop 5=none,none,Switch to Desktop 5
 Switch to Desktop 6=none,none,Switch to Desktop 6
 Switch to Desktop 7=none,none,Switch to Desktop 7
@@ -229,28 +229,28 @@ view_zoom_out=none,Meta+-,Zoom Out
 Cycle Overview=Cycle Overview Opposite
 Increase Opacity=Decrease Opacity
 Switch One Desktop Up=Switch One Desktop Down
-Switch One Desktop to the Left=Switch One Desktop to the Right
-Switch Window Down=Switch Window Up
+Switch One Desktop to the Right=Switch One Desktop to the Left
 Switch Window Right=Switch Window Left
+Switch Window Up=Switch Window Down
+Switch to Next Desktop=Switch to Previous Desktop
 Switch to Next Screen=Switch to Previous Screen
-Switch to Previous Desktop=Switch to Next Desktop
-Switch to Screen Below=Switch to Screen Above
+Switch to Screen Above=Switch to Screen Below
 Switch to Screen to the Left=Switch to Screen to the Right
-Walk Through Windows (Reverse)=Walk Through Windows
+Walk Through Windows=Walk Through Windows (Reverse)
 Walk Through Windows Alternative=Walk Through Windows Alternative (Reverse)
 Walk Through Windows of Current Application=Walk Through Windows of Current Application (Reverse)
 Walk Through Windows of Current Application Alternative (Reverse)=Walk Through Windows of Current Application Alternative
-Window Grow Vertical=Window Shrink Vertical
 Window Lower=Window Raise
-Window One Desktop Up=Window One Desktop Down
+Window One Desktop Down=Window One Desktop Up
 Window One Desktop to the Left=Window One Desktop to the Right
 Window One Screen Down=Window One Screen Up
-Window One Screen to the Left=Window One Screen to the Right
+Window One Screen to the Right=Window One Screen to the Left
 Window Pack Down=Window Pack Up
 Window Pack Left=Window Pack Right
 Window Shrink Horizontal=Window Grow Horizontal
+Window Shrink Vertical=Window Grow Vertical
 Window to Next Desktop=Window to Previous Desktop
-Window to Next Screen=Window to Previous Screen
+Window to Previous Screen=Window to Next Screen
 
 [mediacontrol]
 _k_friendly_name=Media Controller
@@ -266,11 +266,6 @@ seekbackwardmedialong=none,none,Media playback seek backward 30s
 seekforwardmedia=Media Fast Forward,Media Fast Forward,Media playback seek forward 5s
 seekforwardmedialong=none,none,Media playback seek forward 30s
 stopmedia=Media Stop,Media Stop,Stop media playback
-
-[org.chromium.Chromium]
-71D04BB893AB902190E2CD5188DBD5DC-=none,none,Electron shortcut\s
-738FD988BF7403F3BA486D73F1E250DC-Ctrl+0=none,none,Electron shortcut Ctrl+0
-_k_friendly_name=org.chromium.Chromium
 
 [org_kde_powerdevil]
 Decrease Keyboard Brightness=Keyboard Brightness Down,Keyboard Brightness Down,Decrease Keyboard Brightness
@@ -322,6 +317,9 @@ show-on-mouse-pos=none,Meta+V,Show Clipboard Items at Mouse Position
 switch to next activity=none,none,Switch to Next Activity
 switch to previous activity=none,none,Switch to Previous Activity
 toggle do not disturb=none,none,Toggle do not disturb
+
+[services][com.mitchellh.ghostty.desktop]
+_launch=none
 
 [services][org.kde.krunner.desktop]
 RunClipboard=none

@@ -5,11 +5,19 @@ update_info=delete_cursor_old_default_size.upd:DeleteCursorOldDefaultSize,kcminp
 RepeatDelay=350
 RepeatRate=40
 
+[Libinput][12625][20521][       Gaming Keyboard Mouse]
+PointerAcceleration=0.000
+PointerAccelerationProfile=2
+
 [Libinput][5426][132][Razer Razer DeathAdder V2]
 PointerAcceleration=-0.400
 PointerAccelerationProfile=1
 
 [Libinput][5426][156][Razer Razer DeathAdder V2 X HyperSpeed]
+PointerAcceleration=-0.400
+PointerAccelerationProfile=1
+
+[Libinput][6940][7152][Corsair CORSAIR M75 Gaming Mouse]
 PointerAcceleration=-0.400
 PointerAccelerationProfile=1
 

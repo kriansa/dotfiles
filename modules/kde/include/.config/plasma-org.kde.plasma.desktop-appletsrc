@@ -60,6 +60,7 @@ autoFontAndSize=false
 customDateFormat=ddd, MMM. d
 dateDisplayFormat=BesideTime
 dateFormat=custom
+displayTimezoneFormat=FullText
 enabledCalendarPlugins=astronomicalevents
 fontFamily=Roboto Condensed
 fontSize=14
@@ -385,7 +386,7 @@ positions={"3440x1440":[]}
 url=file:///home/dpereira/Downloads
 
 [Containments][46][Wallpaper][org.kde.image][General]
-Image=file:///usr/share/wallpapers/Honeywave/
+Image=file:///usr/share/wallpapers/Air/
 SlidePaths=/usr/share/wallpapers/
 
 [Containments][46][Wallpaper][org.kde.potd][General]
@@ -394,6 +395,7 @@ Provider=wcpotd
 
 [Containments][79]
 ItemGeometries-1280x720=
+ItemGeometries-1920x1080=
 ItemGeometriesHorizontal=
 activityId=1755eaa4-3450-44e9-97de-fe453803621a
 formfactor=0

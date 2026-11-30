@@ -5,10 +5,12 @@ update_info=kwin.upd:replace-scalein-with-scale,kwin.upd:port-minimizeanimation-
 Id_1=1020374b-1ad0-46c1-93fd-16edcba57d61
 Id_2=804d8c76-c41d-4c3a-9999-85d2ebb94631
 Id_3=5bb9b44a-aeb9-44c3-a7f4-1bb73c09819e
+Id_4=3ec81cc6-8e9c-40c2-b017-7aa3f8e3d895
 Name_1=Main
 Name_2=Media
 Name_3=Chat
-Number=3
+Name_4=Game
+Number=4
 Rows=1
 
 [Effect-diminactive]
@@ -26,6 +28,7 @@ Meta=
 
 [NightColor]
 Active=true
+NightTemperature=4000
 
 [Plugins]
 desktopchangeosdEnabled=false
@@ -67,6 +70,14 @@ tiles={"layoutDirection":"horizontal","tiles":[{"width":0.25},{"width":0.5},{"wi
 [Tiling][1020374b-1ad0-46c1-93fd-16edcba57d61][7bf91f8a-ce51-465a-b6b2-914ff98919b3]
 padding=10
 tiles={"layoutDirection":"horizontal","tiles":[{"width":0.4997093023255814},{"width":0.5002906976744186}]}
+
+[Tiling][3ec81cc6-8e9c-40c2-b017-7aa3f8e3d895][7803876c-2455-493c-86e9-1af15dd8675c]
+padding=4
+tiles={"layoutDirection":"horizontal","tiles":[{"width":0.25},{"width":0.5},{"width":0.25}]}
+
+[Tiling][3ec81cc6-8e9c-40c2-b017-7aa3f8e3d895][7bf91f8a-ce51-465a-b6b2-914ff98919b3]
+padding=4
+tiles={"layoutDirection":"horizontal","tiles":[{"width":0.25},{"width":0.5},{"width":0.25}]}
 
 [Tiling][4143c375-0b8a-5fa0-b98b-0da4a7d69606]
 tiles={"layoutDirection":"horizontal","tiles":[{"width":0.5},{"width":0.5}]}

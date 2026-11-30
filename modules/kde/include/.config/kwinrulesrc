@@ -37,6 +37,14 @@ wmclass=spotify spotify
 wmclasscomplete=true
 wmclassmatch=1
 
+[30221f4b-4ede-4678-930d-fdddadc10467]
+Description=Application settings for Overwatch
+clientmachine=localhost
+decorationpolicy=none
+decorationpolicyrule=3
+wmclass=overwatch.exe
+wmclassmatch=1
+
 [32fe6b93-3059-4088-a084-9d78197d4fd2]
 Description=Window settings for Firefox PiP
 above=true
@@ -55,8 +63,24 @@ desktopsrule=3
 wmclass=discord
 wmclassmatch=1
 
+[8189c86e-3451-40d5-b877-db6dbde41da7]
+Description=Application settings for Steam games
+desktops=3ec81cc6-8e9c-40c2-b017-7aa3f8e3d895
+desktopsrule=3
+wmclass=^steam_app_.*
+wmclasscomplete=true
+wmclassmatch=3
+
+[8284c4ce-13eb-4d3c-a179-b5508dd2ebab]
+Description=Application settings for Steam
+desktops=3ec81cc6-8e9c-40c2-b017-7aa3f8e3d895
+desktopsrule=3
+wmclass=steamwebhelper steam
+wmclasscomplete=true
+wmclassmatch=1
+
 [General]
-Order=32fe6b93-3059-4088-a084-9d78197d4fd2,4,2,1,d70395fa-d461-4e35-8671-dc659900fd04,04ad4320-5d2b-4898-9787-82ae0eb2808f
+Order=30221f4b-4ede-4678-930d-fdddadc10467,32fe6b93-3059-4088-a084-9d78197d4fd2,4,2,1,d70395fa-d461-4e35-8671-dc659900fd04,04ad4320-5d2b-4898-9787-82ae0eb2808f,8284c4ce-13eb-4d3c-a179-b5508dd2ebab,8189c86e-3451-40d5-b877-db6dbde41da7
 
 [d70395fa-d461-4e35-8671-dc659900fd04]
 Description=Application settings for ghostty [tile-memory]
