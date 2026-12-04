@@ -651,6 +651,9 @@ class Worktrees:
         if interactive:
             self._maybe_setup_hook()
         with self._default_hooks_path():
+            # The hook's output is captured, so say why the command may sit silent for a while.
+            if self._has_post_checkout_hook():
+                log.info(dim("Running post-checkout hook..."))
             result = self._git.worktree_add(path, branch, create=create)
         if result.returncode != 0:
             raise GitWtError(result.stderr.strip() or "git worktree add failed")
@@ -706,6 +709,13 @@ class Worktrees:
         self._echo(f"{green('✓')} Created post-checkout hook")
         if self._confirm("Edit hook before continuing?"):
             self._editor(hook)
+
+    def _has_post_checkout_hook(self) -> bool:
+        # While adding a worktree, git runs hooks from this directory (see _default_hooks_path),
+        # and only when the hook file is executable.
+        hooks_dir = self._git.common_hooks_dir()
+        hook = os.path.join(hooks_dir, "post-checkout")
+        return bool(hooks_dir) and os.path.isfile(hook) and os.access(hook, os.X_OK)
 
     @contextmanager
     def _default_hooks_path(self) -> Iterator[None]:

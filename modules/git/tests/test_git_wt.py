@@ -442,6 +442,43 @@ class TestWorktreesAdd(unittest.TestCase):
         with self.assertRaises(git_wt.GitWtError):
             self._wt(git).add("x")
 
+    def _common_dir_with_hook(self, *, executable):
+        common_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        hook = common_dir / "hooks" / "post-checkout"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\n")
+        hook.chmod(0o755 if executable else 0o644)
+        return str(common_dir)
+
+    def test_add_announces_post_checkout_hook(self):
+        # Covers both `git wt add` and gc relocating the main branch (non-interactive).
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive):
+                git = FakeGit(
+                    porcelain=make_porcelain([("/repo", "main")]),
+                    common_dir=self._common_dir_with_hook(executable=True),
+                )
+                with (
+                    self.assertLogs("git-wt", level="INFO") as logs,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self._wt(git).add("x", interactive=interactive)
+                self.assertEqual(logs.output, ["INFO:git-wt:Running post-checkout hook..."])
+
+    def test_add_silent_without_runnable_post_checkout_hook(self):
+        cases = {
+            "missing": "/nonexistent/.git",
+            "not executable": self._common_dir_with_hook(executable=False),
+        }
+        for name, common_dir in cases.items():
+            with self.subTest(name):
+                git = FakeGit(porcelain=make_porcelain([("/repo", "main")]), common_dir=common_dir)
+                with (
+                    self.assertNoLogs("git-wt", level="INFO"),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self._wt(git).add("x")
+
     def test_add_surfaces_git_failure(self):
         git = FakeGit(porcelain=make_porcelain([("/repo", "main")]), action_rc={("wt-add", "x"): 1})
         with self.assertRaises(git_wt.GitWtError), contextlib.redirect_stdout(io.StringIO()):
