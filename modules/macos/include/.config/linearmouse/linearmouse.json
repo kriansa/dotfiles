@@ -21,6 +21,7 @@
         }
       },
       "pointer" : {
+        "acceleration" : 0.5,
         "disableAcceleration" : true
       },
       "scrolling" : {
@@ -28,7 +29,7 @@
           "vertical" : 1
         },
         "distance" : {
-          "vertical" : 3
+          "vertical" : 5
         },
         "reverse" : {
           "vertical" : true
