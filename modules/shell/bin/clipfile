@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#
+# Usage: clipfile FILE...
+# Description: Copy files to the GUI clipboard the same way a file manager (Finder, Dolphin) does
+# on Cmd/Ctrl+C. Pasting into an app like Slack then attaches the files; images show inline.
+#
+# The clipboard holds a reference to each file, not its bytes, so the files must still exist when
+# you paste.
+
+set -euo pipefail
+
+usage() {
+  echo "Usage: clipfile FILE..." >&2
+  echo "Copy files to the clipboard as if copied in the file manager." >&2
+}
+
+die() {
+  echo "clipfile: $*" >&2
+  exit 1
+}
+
+copy_macos() {
+  # Writing file URLs to the general pasteboard is what Finder does on Cmd+C. The JavaScript
+  # flavour of osascript can call the macOS clipboard API directly, so nothing needs installing.
+  #
+  # macOS keeps finishing the write in the background after writeObjects returns. If the process
+  # exits right away, only some of the files reach the clipboard when copying several at once, so
+  # it waits briefly before exiting (0.1s was enough for 20 files when tested).
+  #
+  # The single quotes are intended: the "$" belongs to the JavaScript, not to bash.
+  # shellcheck disable=SC2016
+  osascript -l JavaScript -e '
+    ObjC.import("AppKit");
+    function run(paths) {
+      const urls = paths.map((path) => $.NSURL.fileURLWithPath(path));
+      const pasteboard = $.NSPasteboard.generalPasteboard;
+      pasteboard.clearContents;
+      if (!pasteboard.writeObjects($(urls))) {
+        throw new Error("the clipboard rejected the files");
+      }
+      delay(0.5);
+    }
+  ' "$@" >/dev/null
+}
+
+# File URIs need every byte outside a small safe set written as %XX (spaces, accents, '#', ...).
+# Forcing the C locale makes bash walk the path byte by byte instead of character by character.
+uri_encode() {
+  local LC_ALL=C path=$1 encoded='' char byte i
+  for ((i = 0; i < ${#path}; i++)); do
+    char=${path:i:1}
+    case $char in
+      [A-Za-z0-9/._~-]) encoded+=$char ;;
+      *)
+        # Bash can read bytes above 127 as negative numbers; keeping the low 8 bits undoes that.
+        printf -v byte '%d' "'$char"
+        printf -v char '%%%02X' $((byte & 255))
+        encoded+=$char
+        ;;
+    esac
+  done
+  printf '%s' "$encoded"
+}
+
+copy_linux() {
+  local uri_list='' path
+  # A "text/uri-list" is the format Linux file managers put on the clipboard when copying files.
+  # Each line ends in CRLF, as the format requires.
+  for path in "$@"; do
+    uri_list+="file://$(uri_encode "$path")"$'\r\n'
+  done
+
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
+    printf '%s' "$uri_list" | wl-copy --type text/uri-list
+  elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null; then
+    printf '%s' "$uri_list" | xclip -selection clipboard -t text/uri-list
+  else
+    die "no clipboard tool found (needs wl-copy on Wayland or xclip on X11)"
+  fi
+}
+
+if (($# == 0)); then
+  usage
+  exit 1
+fi
+case $1 in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+esac
+
+# Over SSH the clipboard you would paste from is on another machine, and the terminal escape
+# that pbcopy uses in that case can only carry text, not files.
+if [[ -n ${SSH_CONNECTION:-} || -n ${SSH_TTY:-} ]]; then
+  die "can't copy files to your local clipboard over SSH"
+fi
+
+paths=()
+for arg in "$@"; do
+  [[ -e $arg ]] || die "no such file: $arg"
+  paths+=("$(realpath "$arg")")
+done
+
+case $OSTYPE in
+  darwin*) copy_macos "${paths[@]}" ;;
+  linux*) copy_linux "${paths[@]}" ;;
+  *) die "unsupported OS: $OSTYPE" ;;
+esac
+
+if ((${#paths[@]} == 1)); then
+  echo "=> Copied ${paths[0]} to the clipboard."
+else
+  echo "=> Copied ${#paths[@]} files to the clipboard."
+fi
