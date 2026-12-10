@@ -53,14 +53,18 @@ function load_session()
   vim.cmd("source " .. metafile_path)
 
   -- If after loading the session, any of these buffers exist, we can close them.
-  buffers_to_close = {
-    vim.fn.getcwd(),
-    "oil://" .. vim.fn.getcwd() .. "/",
+  -- Buffers are compared by their exact name because `:bdelete <name>` treats the name as a search
+  -- pattern, which also matches every file inside this directory and then refuses to delete.
+  local cwd = vim.fn.getcwd()
+  local buffers_to_close = {
+    [cwd] = true,
+    [cwd .. "/"] = true,
+    ["oil://" .. cwd .. "/"] = true,
   }
 
-  for _, buf in ipairs(buffers_to_close) do
-    if vim.fn.bufexists(buf) == 1 then
-      vim.cmd("bd " .. buf)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if buffers_to_close[vim.api.nvim_buf_get_name(buf)] then
+      vim.api.nvim_buf_delete(buf, {})
     end
   end
 end
