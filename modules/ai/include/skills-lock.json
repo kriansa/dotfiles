@@ -1,12 +1,5 @@
 {
   "skills": {
-    "analyze-logs": {
-      "commit": "9b5caec01432873b0505f17242a728a7c4d22556",
-      "computedHash": "7a38e36a9abf4af2b6ccc44b97760aa50d9351b657335bf632f0e810b8caa2cd",
-      "skillPath": "plugin/skills/analyze-logs/SKILL.md",
-      "source": "ctrlb-hq/ctrlb-decompose",
-      "sourceType": "github"
-    },
     "domain-modeling": {
       "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
       "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
