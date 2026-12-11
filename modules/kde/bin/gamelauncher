@@ -26,7 +26,7 @@ import signal
 import subprocess
 import sys
 
-from gi.repository import Gio, GLib  # type: ignore[import-not-found]
+from gi.repository import Gio, GLib  # ty: ignore[import-not-found]
 
 # Only used when the variable isn't already set, so a single launch can override any of them,
 # e.g. `DXVK_HUD=0 gamelauncher %command%`.

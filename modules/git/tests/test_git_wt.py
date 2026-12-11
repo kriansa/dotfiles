@@ -5,10 +5,6 @@ path. Its top level only defines things (guarded by __main__), so importing is s
 Run: python3 -m unittest discover -s modules/git/tests -t modules/git/tests -v
 """
 
-# The tool is loaded dynamically by path, so its symbols (e.g. git_wt.Git) are not
-# statically resolvable by mypy; types are exercised at runtime instead.
-# mypy: ignore-errors
-
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -26,7 +22,12 @@ sys.dont_write_bytecode = True
 
 _TOOL = Path(__file__).resolve().parents[1] / "bin" / "git-wt"
 _loader = importlib.machinery.SourceFileLoader("git_wt", str(_TOOL))
-_spec = importlib.util.spec_from_loader("git_wt", _loader)
+# Python 3.15's type stubs dropped SourceFileLoader.load_module but spec_from_loader's expected
+# loader type still requires it, so the type checker rejects a loader that works at runtime.
+_spec = importlib.util.spec_from_loader(
+    "git_wt",
+    _loader,  # ty: ignore[invalid-argument-type]
+)
 assert _spec is not None
 git_wt = importlib.util.module_from_spec(_spec)
 _loader.exec_module(git_wt)

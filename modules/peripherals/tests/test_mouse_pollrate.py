@@ -5,9 +5,6 @@ level only defines things (guarded by __main__), so importing is safe on any pla
 Run: python3 -m unittest discover -s modules/peripherals/tests -t modules/peripherals/tests -v
 """
 
-# The tool is loaded dynamically by path, so its symbols are not statically resolvable by mypy.
-# mypy: ignore-errors
-
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -26,7 +23,12 @@ sys.dont_write_bytecode = True
 
 _TOOL = Path(__file__).resolve().parents[1] / "bin" / "mouse-pollrate"
 _loader = importlib.machinery.SourceFileLoader("mouse_pollrate", str(_TOOL))
-_spec = importlib.util.spec_from_loader("mouse_pollrate", _loader)
+# Python 3.15's type stubs dropped SourceFileLoader.load_module but spec_from_loader's expected
+# loader type still requires it, so the type checker rejects a loader that works at runtime.
+_spec = importlib.util.spec_from_loader(
+    "mouse_pollrate",
+    _loader,  # ty: ignore[invalid-argument-type]
+)
 assert _spec is not None
 mp = importlib.util.module_from_spec(_spec)
 sys.modules["mouse_pollrate"] = mp

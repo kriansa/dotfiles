@@ -155,6 +155,7 @@ return {
         ts_ls = {},
         vuels = {},
         ruff = {},
+        ty = {},
         gopls = {
           settings = {
             -- Gopls doesn't support dynamic workspace folders, so we need to force it to build

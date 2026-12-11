@@ -5,10 +5,6 @@ path. Its top level only defines things (guarded by __main__), so importing is s
 Run: python3 -m unittest discover -s modules/tmux/tests -t modules/tmux/tests -v
 """
 
-# The tool is loaded dynamically by path, so its symbols (e.g. tmux_snap.Tmux) are not
-# statically resolvable by mypy; types are exercised at runtime instead.
-# mypy: ignore-errors
-
 import ctypes
 import importlib.machinery
 import importlib.util
@@ -27,7 +23,12 @@ sys.dont_write_bytecode = True
 
 _TOOL = Path(__file__).resolve().parents[1] / "bin" / "tmux-snap"
 _loader = importlib.machinery.SourceFileLoader("tmux_snap", str(_TOOL))
-_spec = importlib.util.spec_from_loader("tmux_snap", _loader)
+# Python 3.15's type stubs dropped SourceFileLoader.load_module but spec_from_loader's expected
+# loader type still requires it, so the type checker rejects a loader that works at runtime.
+_spec = importlib.util.spec_from_loader(
+    "tmux_snap",
+    _loader,  # ty: ignore[invalid-argument-type]
+)
 assert _spec is not None
 tmux_snap = importlib.util.module_from_spec(_spec)
 # Register before executing: dataclasses resolves a field's forward-referenced type (Pane's

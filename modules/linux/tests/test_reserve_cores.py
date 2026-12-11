@@ -5,9 +5,6 @@ defines things (guarded by __main__), so importing is safe on any platform.
 Run: python3 -m unittest discover -s modules/linux/tests -t modules/linux/tests -v
 """
 
-# The tool is loaded dynamically by path, so its symbols are not statically resolvable by mypy.
-# mypy: ignore-errors
-
 import importlib.machinery
 import importlib.util
 import sys
@@ -20,7 +17,12 @@ sys.dont_write_bytecode = True
 
 _TOOL = Path(__file__).resolve().parents[1] / "bin" / "reserve-cores"
 _loader = importlib.machinery.SourceFileLoader("reserve_cores", str(_TOOL))
-_spec = importlib.util.spec_from_loader("reserve_cores", _loader)
+# Python 3.15's type stubs dropped SourceFileLoader.load_module but spec_from_loader's expected
+# loader type still requires it, so the type checker rejects a loader that works at runtime.
+_spec = importlib.util.spec_from_loader(
+    "reserve_cores",
+    _loader,  # ty: ignore[invalid-argument-type]
+)
 assert _spec is not None
 rc = importlib.util.module_from_spec(_spec)
 sys.modules["reserve_cores"] = rc

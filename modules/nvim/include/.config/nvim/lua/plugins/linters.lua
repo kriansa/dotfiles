@@ -129,7 +129,7 @@ return {
 
       require('lint').linters_by_ft = {
         ruby = {"standardrb_or_rubocop", "reek"},
-        python = {"ruff", "mypy"},
+        python = {"ruff"},
 
         ["yaml.ansible"] = {"ansible_lint"},
 

@@ -33,7 +33,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -572,7 +572,7 @@ class AccountResolver:
         return ctx
 
     @contextmanager
-    def activated(self) -> Iterator[GhContext]:
+    def activated(self) -> Generator[GhContext]:
         ctx = self._resolve()
         try:
             yield ctx
@@ -624,11 +624,11 @@ class Worktrees:
         self._editor = editor or _open_in_editor
         self._echo = echo  # user-facing lines; gc silences these and the Reporter prints them
 
-    def list(self) -> list[Worktree]:
+    def all(self) -> list[Worktree]:
         return Worktree.parse_list(self._git.worktrees_porcelain())
 
     def main_path(self) -> str:
-        trees = self.list()
+        trees = self.all()
         if not trees:
             raise GitWtError("not a git repository")
         return trees[0].path
@@ -637,7 +637,7 @@ class Worktrees:
         return sibling_worktree_path(self.main_path(), branch)
 
     def path_for_branch(self, branch: str) -> str | None:
-        return next((wt.path for wt in self.list() if wt.branch == branch), None)
+        return next((wt.path for wt in self.all() if wt.branch == branch), None)
 
     def print_list(self) -> None:
         sys.stdout.write(self._git.worktree_list())
@@ -693,7 +693,7 @@ class Worktrees:
 
     def _maybe_setup_hook(self) -> None:
         # Only offer this on the very first worktree in a repo.
-        if len(self.list()) != 1:
+        if len(self.all()) != 1:
             return
         hooks_dir = self._git.common_hooks_dir()
         if not hooks_dir:
@@ -718,7 +718,7 @@ class Worktrees:
         return bool(hooks_dir) and os.path.isfile(hook) and os.access(hook, os.X_OK)
 
     @contextmanager
-    def _default_hooks_path(self) -> Iterator[None]:
+    def _default_hooks_path(self) -> Generator[None]:
         # `git worktree add` fires post-checkout via core.hooksPath; if the repo points that
         # elsewhere, temporarily restore the default so the hook runs, then put it back.
         hooks_dir = self._git.common_hooks_dir()
@@ -874,7 +874,7 @@ class Cleaner:
         no_fetch: bool,
     ) -> CleanupPlan:
         default = self._default_branch()
-        worktrees = self._worktrees.list()
+        worktrees = self._worktrees.all()
         main = worktrees[0]
         self_wt = os.path.realpath(self._git.top_level() or self._git.cwd)
 
