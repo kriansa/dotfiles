@@ -5,7 +5,6 @@
     "CLAUDE_CODE_SHELL": "/bin/zsh",
     "SHELL": "/bin/zsh",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    "FORCE_AUTOUPDATE_PLUGINS": "1",
     "DISABLE_INSTALLATION_CHECKS": "1",
     "DISABLE_UPDATES": "1",
     "CLAUDE_CODE_TMUX_TRUECOLOR": "1",
@@ -55,6 +54,9 @@
   "modelSettings": {
     "claude-opus-5-5": {
       "effortLevel": "xhigh"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "xhigh"
     }
   },
   "tui": "fullscreen",
@@ -67,9 +69,10 @@
   "disableAutoMode": "disable",
   "theme": "light",
   "preferredNotifChannel": "terminal_bell",
+  "idleCompaction": false,
+  "autoCompactWindow": 800000,
   "wheelScrollAccelerationEnabled": false,
   "teammateMode": "tmux",
   "voiceEnabled": true,
-  "idleCompaction": false,
   "externalEditorContext": true
 }

@@ -35,6 +35,8 @@ main() {
   run "Update Python global packages" "update-python-packages"
   is-enabled ruby && run "Update Ruby and its global packages" "update-ruby"
   is-enabled golang && run "Update Golang global packages" "update-go-packages"
+  run "Update Claude Code plugins" "update-claude-plugins"
+  run "Update AI skills" "update-ai-skills"
   run "Updating fish completions" "fish -c fish_update_completions"
 }
 

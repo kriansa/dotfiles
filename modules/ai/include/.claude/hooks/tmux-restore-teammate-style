@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Claude Code's tmux teammate backend styles each new teammate pane and switches
+# pane borders on for the whole window. It never puts any of that back. This runs
+# right after a teammate is spawned and returns tmux to the user's own defaults.
+[ -n "$TMUX" ] || exit 0
+command -v tmux >/dev/null 2>&1 || exit 0
+
+WIN=$(tmux display-message -p -t "$TMUX_PANE" '#{window_id}' 2>/dev/null) || exit 0
+[ -n "$WIN" ] || exit 0
+
+# The only setting that escapes the teammate's own pane and changes the window.
+tmux set-option -w -u -t "$WIN" pane-border-status 2>/dev/null
+
+# Teammate panes are the ones the backend marked with remain-on-exit. Leave that
+# marker alone: it is what keeps a crashed teammate's output readable.
+for pane in $(tmux list-panes -t "$WIN" -F '#{pane_id}' 2>/dev/null); do
+  [ "$pane" = "$TMUX_PANE" ] && continue
+  case "$(tmux show-options -p -t "$pane" 2>/dev/null)" in
+    *remain-on-exit*)
+      for opt in pane-border-style pane-active-border-style pane-border-format window-style; do
+        tmux set-option -p -u -t "$pane" "$opt" 2>/dev/null
+      done
+      ;;
+  esac
+done
+
+exit 0

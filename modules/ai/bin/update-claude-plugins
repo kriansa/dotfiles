@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#
+# Updates the Claude Code plugin marketplaces and every installed plugin. Automatic plugin updates
+# are turned off on purpose, so they reach GitHub (and the security key used for SSH) only when this
+# script is run on demand.
+#
+# Claude has no command to update all plugins at once, and a plugin installed for a single project
+# is updated from inside that project. Claude's own record of installed plugins is the only place
+# that lists which project each one belongs to, so it is read from there.
+
+set -o pipefail
+
+INSTALLED_PLUGINS="$HOME/.claude/plugins/installed_plugins.json"
+
+main() {
+  trap exit INT
+
+  echo "Updating marketplaces..."
+  claude plugin marketplace update || exit 1
+
+  local failed=() skipped=()
+  local plugin scope project
+
+  # The list is read from file descriptor 3 so that the default input stays connected to the
+  # terminal, which Claude needs when it asks to confirm a command declared by a marketplace
+  while IFS=$'\t' read -r -u 3 plugin scope project; do
+    echo
+    if [ -z "$project" ]; then
+      echo "Updating $plugin ($scope)"
+      claude plugin update "$plugin" --scope "$scope" || failed+=("$plugin")
+    elif [ -d "$project" ]; then
+      echo "Updating $plugin ($scope: $project)"
+      (cd "$project" && claude plugin update "$plugin" --scope "$scope") || failed+=("$plugin")
+    else
+      echo "Skipping $plugin: project $project no longer exists"
+      skipped+=("$plugin ($project)")
+    fi
+  done 3< <(jq -r '
+    .plugins | to_entries[] | .key as $id | .value[] | [$id, .scope, (.projectPath // "")] | @tsv
+  ' "$INSTALLED_PLUGINS")
+
+  echo
+  if [ ${#skipped[@]} -gt 0 ]; then
+    echo "Skipped plugins whose project is gone:"
+    printf '  %s\n' "${skipped[@]}"
+  fi
+  if [ ${#failed[@]} -gt 0 ]; then
+    echo "Failed to update:"
+    printf '  %s\n' "${failed[@]}"
+    exit 1
+  fi
+  echo "Done. Restart running Claude sessions to load the updated plugins."
+}
+
+main

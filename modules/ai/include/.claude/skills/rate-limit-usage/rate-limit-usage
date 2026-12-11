@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euo pipefail
+
+usage_file="$HOME/.claude/statusline-usage.json"
+
+if [ ! -f "$usage_file" ]; then
+    echo "error: $usage_file does not exist yet (statusline hasn't rendered in any session)" >&2
+    exit 1
+fi
+
+find_current_session_id() {
+    local pid=$$
+    for _ in 1 2 3 4 5 6; do
+        if [ -f "$HOME/.claude/sessions/${pid}.json" ]; then
+            jq -r '.sessionId // empty' "$HOME/.claude/sessions/${pid}.json" 2>/dev/null
+            return 0
+        fi
+        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+        [ -z "$pid" ] && return 1
+    done
+    return 1
+}
+
+current_session_id=$(find_current_session_id || true)
+file_session_id=$(jq -r '.session_id // empty' "$usage_file")
+
+if [ -n "$current_session_id" ] && [ "$current_session_id" != "$file_session_id" ]; then
+    echo "warning: statusline-usage.json belongs to a different session ($file_session_id), not this one ($current_session_id) — numbers below may be stale/wrong for this session" >&2
+fi
+
+five_pct=$(jq -r '.five_hour.used_percentage // empty' "$usage_file")
+five_resets=$(jq -r '.five_hour.resets_at // empty' "$usage_file")
+week_pct=$(jq -r '.seven_day.used_percentage // empty' "$usage_file")
+week_resets=$(jq -r '.seven_day.resets_at // empty' "$usage_file")
+updated_at=$(jq -r '.updated_at // empty' "$usage_file")
+
+fmt_resets() {
+    local ts="$1"
+    [ -z "$ts" ] && { echo "unknown"; return; }
+    date -r "$ts" 2>/dev/null || date -d "@$ts" 2>/dev/null || echo "$ts"
+}
+
+# Appends " (in H:MMh)" when reset is under 5h away; empty string otherwise.
+fmt_countdown() {
+    local ts="$1"
+    [ -z "$ts" ] && { echo ""; return; }
+    local now diff
+    now=$(date +%s)
+    diff=$(( ts - now ))
+    if [ "$diff" -gt 0 ] && [ "$diff" -lt $((5 * 3600)) ]; then
+        printf " (in %d:%02dh)" $((diff / 3600)) $(((diff % 3600) / 60))
+    fi
+}
+
+echo "5-hour window: ${five_pct:-?}% used, resets $(fmt_resets "$five_resets")$(fmt_countdown "$five_resets")"
+echo "7-day window:  ${week_pct:-?}% used, resets $(fmt_resets "$week_resets")$(fmt_countdown "$week_resets")"
+echo "(last updated: ${updated_at:-unknown})"
