@@ -42,6 +42,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/tmux-restore-teammate-style"
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
