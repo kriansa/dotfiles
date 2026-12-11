@@ -45,7 +45,7 @@ vim.api.nvim_create_autocmd("VimResized", {
 vim.api.nvim_create_autocmd("TextYankPost", {
   pattern = "*",
   callback = function()
-    vim.highlight.on_yank({ timeout = 80 })
+    vim.hl.hl_op({ timeout = 80 })
   end
 })
 
