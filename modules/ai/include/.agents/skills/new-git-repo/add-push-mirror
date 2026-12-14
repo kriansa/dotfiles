@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+#
+# Makes Forgejo copy a repository to its GitHub twin after every push (a "push mirror").
+#
+# Both secrets involved, the Forgejo API token and the GitHub token Forgejo pushes with, are read
+# inside this script and handed straight to the API. They never appear in command-line arguments,
+# which other processes can see, nor in anything printed, so whoever runs this never sees them.
+
+set -euo pipefail
+
+FORGEJO_HOST=git.svc.lan.cx
+FORGEJO_OWNER=dpereira
+GITHUB_OWNER=kriansa
+GITHUB_TOKEN_ENTRY=Github/Forgejo-PAT
+FJ_KEYS=${XDG_DATA_HOME:-$HOME/.local/share}/forgejo-cli/keys.json
+
+if [[ $# -ne 1 || -z $1 ]]; then
+  echo "Usage: $(basename "$0") <repo-name>" >&2
+  exit 2
+fi
+repo=$1
+
+forgejo_token=$(jq -r --arg host "$FORGEJO_HOST" '.hosts[$host].token // empty' "$FJ_KEYS")
+if [[ -z $forgejo_token ]]; then
+  echo "No Forgejo token for $FORGEJO_HOST in $FJ_KEYS. Log in with 'fj auth' first." >&2
+  exit 1
+fi
+
+# The token travels as a header read from a pipe rather than as an argument, so it stays out of
+# the process list.
+forgejo_api() {
+  local method=$1 path=$2
+  shift 2
+  curl -sS --fail-with-body -X "$method" \
+    -H @<(printf 'Authorization: token %s\n' "$forgejo_token") \
+    -H 'Content-Type: application/json' \
+    "$@" "https://$FORGEJO_HOST/api/v1/$path"
+}
+
+if ! forgejo_api GET "repos/$FORGEJO_OWNER/$repo" -o /dev/null; then
+  echo "Forgejo has no repository $FORGEJO_OWNER/$repo. Create it first." >&2
+  exit 1
+fi
+
+# Only the address and sync settings are shown, never the credentials stored with a mirror.
+show_mirror='{remote_address, interval, sync_on_commit, last_update, last_error}'
+
+existing=$(forgejo_api GET "repos/$FORGEJO_OWNER/$repo/push_mirrors")
+if [[ $(jq length <<<"$existing") -gt 0 ]]; then
+  echo "$FORGEJO_OWNER/$repo already has a push mirror; nothing changed:" >&2
+  jq "map($show_mirror)" <<<"$existing"
+  exit 1
+fi
+
+# The password store keeps the token on the first line of the entry. Reading all of its output
+# (rather than stopping after one line) lets `pass` finish cleanly instead of being cut off.
+if ! github_token=$(pass show "$GITHUB_TOKEN_ENTRY" | sed -n 1p) || [[ -z $github_token ]]; then
+  echo "Could not read $GITHUB_TOKEN_ENTRY from the password store." >&2
+  echo "Unlock the GPG key (for example by running 'pass show $GITHUB_TOKEN_ENTRY >/dev/null' in a terminal), then run this again." >&2
+  exit 1
+fi
+
+if ! created=$(
+  printf '%s' "$github_token" |
+    jq -Rs \
+      --arg address "https://github.com/$GITHUB_OWNER/$repo.git" \
+      --arg username "$GITHUB_OWNER" \
+      '{remote_address: $address, remote_username: $username, remote_password: .,
+        interval: "8h0m0s", sync_on_commit: true}' |
+    forgejo_api POST "repos/$FORGEJO_OWNER/$repo/push_mirrors" --data @-
+); then
+  echo "Forgejo refused to create the push mirror:" >&2
+  echo "$created" >&2
+  exit 1
+fi
+jq "$show_mirror" <<<"$created"
