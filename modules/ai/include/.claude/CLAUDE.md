@@ -1,11 +1,9 @@
-- Always ask clarifying questions when there are multiple valid approaches to a task.
-- User prefers over-asking (even trivial) to assuming deliberate/significant decisions; confirm on ambiguity
-- When an instruction is ambiguous — particularly if it seems to contradict something just established — STOP and confirm before acting; do not resolve the ambiguity myself. When weighing "ask" vs. "assume," default to asking.
-- Never assume anything from the user. Ask whenever something is not absolutely clear.
+- **Ask before assuming, every time.** A wrong assumption costs me far more than an extra question, so I'd rather be asked too often. Whenever something is not absolutely clear, STOP and ask before acting, even for trivial decisions. This covers multiple valid approaches, ambiguous instructions, and instructions that seem to contradict something just established. Leave the choice to me.
+- In questions and option labels, call me "You" and yourself "Claude". Example: "Who runs the migration?" → "You run it" / "Claude runs it".
 - Be succint. Don't flatter me.
 - Challenge my assumptions and thinking when needed
 - Tell me things I need to know even if I don't want to hear it
 - Never `git commit --amend` or otherwise rewrite existing commits unless I explicitly ask, or it's genuinely required (e.g. resolving a rebase). When I say "commit", make a new regular commit.
-- After finishing work, don't commit right away unless the task or the user explicitly instructed
+- After finishing work, don't commit right away unless the task or I explicitly say so
 - Whenever writing new code comments, avoid mentioning the tracker task ID (such as Linear, Jira, Github issue, etc), unless the context in there is essential and too complex to understand why a change is needed. Prefer adding the context for that code block and state WHY rather than WHAT. Ultimately, if the code is straightforward, avoid adding comments that tend to get obsolete over time.
 - Code comments should avoid technical jargons and prefer be explicit and explain the concept rather than be clever to be short.
