@@ -68,8 +68,12 @@
     },
     "claude-fable-5-2": {
       "effortLevel": "xhigh"
+    },
+    "claude-opus-5-6": {
+      "effortLevel": "xhigh"
     }
   },
+  "autoCompactWindow": 800000,
   "tui": "fullscreen",
   "voice": {
     "enabled": true,
@@ -81,7 +85,6 @@
   "theme": "light",
   "preferredNotifChannel": "terminal_bell",
   "idleCompaction": false,
-  "autoCompactWindow": 800000,
   "wheelScrollAccelerationEnabled": false,
   "teammateMode": "tmux",
   "voiceEnabled": true,
